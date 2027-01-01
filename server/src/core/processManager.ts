@@ -1,0 +1,262 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import net from 'node:net';
+import type { SecurityEngine } from '../security/securityEngine.js';
+
+export interface CommandResult {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  combined: string;
+  timedOut: boolean;
+  cancelled: boolean;
+  durationMs: number;
+}
+
+export interface ManagedProcessHandle {
+  id: string;
+  pid: number;
+  child: ChildProcess;
+  logs: string[];
+  errors: string[];
+  stop: () => Promise<void>;
+}
+
+/**
+ * Resolves Windows .cmd wrappers for npm/npx/pnpm/yarn cleanly without arbitrary shell injection.
+ */
+function resolveExecutable(cmd: string, args: string[]): { file: string; finalArgs: string[] } {
+  if (process.platform === 'win32') {
+    const lower = cmd.toLowerCase();
+    if (lower === 'npm' || lower === 'npx' || lower === 'pnpm' || lower === 'yarn') {
+      return { file: process.env.ComSpec || 'cmd.exe', finalArgs: ['/d', '/s', '/c', `${cmd}.cmd`, ...args] };
+    }
+  }
+  return { file: cmd, finalArgs: args };
+}
+
+export async function killProcessTree(pid: number): Promise<void> {
+  if (!pid || pid <= 0) return;
+  if (process.platform === 'win32') {
+    await new Promise<void>((resolve) => {
+      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('close', () => resolve());
+      killer.on('error', () => resolve());
+    });
+  } else {
+    try {
+      process.kill(-pid, 'SIGTERM');
+    } catch {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        // already exited
+      }
+    }
+  }
+}
+
+export async function findFreePort(preferredStart = 4300): Promise<number> {
+  for (let port = preferredStart; port < preferredStart + 400; port++) {
+    const available = await new Promise<boolean>((resolve) => {
+      const srv = net.createServer();
+      srv.once('error', () => resolve(false));
+      srv.once('listening', () => {
+        srv.close(() => resolve(true));
+      });
+      srv.listen(port, '127.0.0.1');
+    });
+    if (available) return port;
+  }
+  throw new Error('Unable to find an available local port');
+}
+
+export class ProcessManager {
+  private readonly activeOneShots = new Map<string, ChildProcess>();
+  private readonly activeDaemons = new Map<string, ManagedProcessHandle>();
+
+  constructor(private readonly security: SecurityEngine) {}
+
+  public async runCommand(options: {
+    taskId: string;
+    command: string;
+    args: string[];
+    cwd: string;
+    env?: Record<string, string | undefined>;
+    timeoutMs?: number;
+    onChunk?: (line: string) => void;
+  }): Promise<CommandResult> {
+    this.security.validateCommand(options.command, options.args);
+    const { file, finalArgs } = resolveExecutable(options.command, options.args);
+    const start = Date.now();
+    const timeoutMs = options.timeoutMs ?? 120_000;
+
+    return await new Promise<CommandResult>((resolve) => {
+      let stdout = '';
+      let stderr = '';
+      let combined = '';
+      let timedOut = false;
+      let cancelled = false;
+      let settled = false;
+
+      const child = spawn(file, finalArgs, {
+        cwd: options.cwd,
+        env: { ...process.env, ...options.env },
+        shell: false,
+        windowsHide: true,
+      });
+
+      this.activeOneShots.set(options.taskId, child);
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        if (child.pid) {
+          void killProcessTree(child.pid);
+        }
+      }, timeoutMs);
+
+      const pushData = (chunk: Buffer, target: 'stdout' | 'stderr') => {
+        const masked = this.security.maskSecrets(chunk.toString('utf8'));
+        if (target === 'stdout') stdout += masked;
+        else stderr += masked;
+        combined += masked;
+        if (combined.length > 250_000) {
+          combined = combined.slice(-250_000);
+        }
+        options.onChunk?.(masked);
+      };
+
+      child.stdout?.on('data', (d: Buffer) => pushData(d, 'stdout'));
+      child.stderr?.on('data', (d: Buffer) => pushData(d, 'stderr'));
+
+      const finish = (code: number | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.activeOneShots.delete(options.taskId);
+        resolve({
+          exitCode: code,
+          stdout,
+          stderr,
+          combined,
+          timedOut,
+          cancelled,
+          durationMs: Date.now() - start,
+        });
+      };
+
+      child.on('error', (err) => {
+        const msg = this.security.maskSecrets(String(err.message ?? err));
+        stderr += `\n${msg}`;
+        combined += `\n${msg}`;
+        finish(-1);
+      });
+
+      child.on('close', (code) => {
+        if ((child as ChildProcess & { __vibeciCancelled?: boolean }).__vibeciCancelled) {
+          cancelled = true;
+        }
+        finish(code);
+      });
+    });
+  }
+
+  public async cancelTask(taskId: string): Promise<boolean> {
+    const child = this.activeOneShots.get(taskId);
+    if (!child) return false;
+    (child as ChildProcess & { __vibeciCancelled?: boolean }).__vibeciCancelled = true;
+    if (child.pid) {
+      await killProcessTree(child.pid);
+    } else {
+      child.kill();
+    }
+    this.activeOneShots.delete(taskId);
+    return true;
+  }
+
+  public startManagedProcess(options: {
+    id: string;
+    command: string;
+    args: string[];
+    cwd: string;
+    env?: Record<string, string | undefined>;
+    onLog?: (line: string, isError: boolean) => void;
+  }): ManagedProcessHandle {
+    this.security.validateCommand(options.command, options.args);
+    const existing = this.activeDaemons.get(options.id);
+    if (existing) {
+      void existing.stop();
+    }
+
+    const { file, finalArgs } = resolveExecutable(options.command, options.args);
+    const child = spawn(file, finalArgs, {
+      cwd: options.cwd,
+      env: { ...process.env, ...options.env },
+      shell: false,
+      windowsHide: true,
+    });
+
+    const logs: string[] = [];
+    const errors: string[] = [];
+
+    const append = (raw: string, isErr: boolean) => {
+      const masked = this.security.maskSecrets(raw);
+      for (const line of masked.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        logs.push(line);
+        if (logs.length > 300) logs.shift();
+        if (isErr || /\b(error|exception|unhandled|fatal|econnrefused|eaddrinuse)\b/i.test(line)) {
+          errors.push(line);
+          if (errors.length > 100) errors.shift();
+        }
+        options.onLog?.(line, isErr);
+      }
+    };
+
+    child.stdout?.on('data', (d: Buffer) => append(d.toString('utf8'), false));
+    child.stderr?.on('data', (d: Buffer) => append(d.toString('utf8'), true));
+
+    const handle: ManagedProcessHandle = {
+      id: options.id,
+      pid: child.pid ?? 0,
+      child,
+      logs,
+      errors,
+      stop: async () => {
+        this.activeDaemons.delete(options.id);
+        if (child.pid && child.exitCode === null) {
+          await killProcessTree(child.pid);
+        }
+      },
+    };
+
+    child.on('close', () => {
+      this.activeDaemons.delete(options.id);
+    });
+
+    this.activeDaemons.set(options.id, handle);
+    return handle;
+  }
+
+  public getDaemon(id: string): ManagedProcessHandle | undefined {
+    return this.activeDaemons.get(id);
+  }
+
+  public async stopDaemon(id: string): Promise<void> {
+    const d = this.activeDaemons.get(id);
+    if (d) await d.stop();
+  }
+
+  public async stopAll(): Promise<void> {
+    const tasks: Array<Promise<unknown>> = [];
+    for (const id of Array.from(this.activeOneShots.keys())) {
+      tasks.push(this.cancelTask(id));
+    }
+    for (const d of Array.from(this.activeDaemons.values())) {
+      tasks.push(d.stop());
+    }
+    await Promise.allSettled(tasks);
+  }
+}

@@ -1,0 +1,473 @@
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import type { VibeCiEngine } from '../core/engine.js';
+import { handleMcpToolCall } from '../mcp/mcpServer.js';
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.json': 'application/json; charset=utf-8',
+  '.ico': 'image/x-icon',
+};
+
+function loadOrCreateApiToken(dataDir: string): string {
+  const tokenPath = path.join(dataDir, 'vault', 'api.token');
+  fs.mkdirSync(path.dirname(tokenPath), { recursive: true });
+  if (fs.existsSync(tokenPath)) {
+    const existing = fs.readFileSync(tokenPath, 'utf8').trim();
+    if (existing.length >= 32) return existing;
+  }
+  const token = crypto.randomBytes(24).toString('hex');
+  fs.writeFileSync(tokenPath, token, { mode: 0o600 });
+  return token;
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return await new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > 2 * 1024 * 1024) {
+        reject(new Error('Request body exceeds 2 MB limit'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error('Invalid JSON request body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown, maskFn?: (s: string) => string): void {
+  const json = JSON.stringify(body);
+  const payload = maskFn ? maskFn(json) : json;
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
+export interface LocalApiServer {
+  server: http.Server;
+  token: string;
+  port: number;
+  url: string;
+  close: () => Promise<void>;
+}
+
+export async function startLocalApiServer(options: {
+  engine: VibeCiEngine;
+  port?: number;
+  uiDistDir?: string;
+}): Promise<LocalApiServer> {
+  const { engine } = options;
+  const port = options.port ?? Number(process.env.VIBECI_PORT || 4177);
+  const token = loadOrCreateApiToken(engine.db.dataDir);
+  engine.credentials.registerSecretForMasking(token);
+  const sseClients = new Set<ServerResponse>();
+
+  const unsubscribe = engine.pipelines.subscribe((evt) => {
+    const data = `data: ${engine.security.maskSecrets(JSON.stringify(evt))}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(data);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  });
+
+  const uiDistDir = options.uiDistDir ?? path.resolve(process.cwd(), 'ui', 'dist');
+
+  const isAllowedLocalOrigin = (origin: string | undefined): boolean => {
+    if (!origin) return true;
+    return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+    const pathname = url.pathname;
+    const method = (req.method ?? 'GET').toUpperCase();
+    const origin = req.headers.origin;
+
+    if (!isAllowedLocalOrigin(origin)) {
+      sendJson(res, 403, { error: 'Forbidden cross-origin access to local VibeCI engine.' });
+      return;
+    }
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-VibeCI-Token');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    }
+    if (method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    // Health check (unauthenticated loopback probe)
+    if (pathname === '/api/health' && method === 'GET') {
+      sendJson(res, 200, { status: 'ok', service: 'vibeci', dataDir: engine.db.dataDir, localOnly: true });
+      return;
+    }
+
+    // Same-origin local dashboard bootstrap token endpoint
+    if (pathname === '/api/bootstrap' && method === 'GET') {
+      const fetchSite = req.headers['sec-fetch-site'];
+      if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        sendJson(res, 403, { error: 'Cross-site token bootstrap denied.' });
+        return;
+      }
+      // Deliberately bypass secret masker only for this loopback bootstrap handshake
+      sendJson(res, 200, {
+        token,
+        dataDir: engine.db.dataDir,
+        mcpCommand: `node "${path.resolve(process.cwd(), 'server', 'dist', 'mcp', 'mcpServer.js')}"`,
+      });
+      return;
+    }
+
+    // Authenticate all other /api/* requests
+    if (pathname.startsWith('/api/')) {
+      const provided = String(req.headers['x-vibeci-token'] || url.searchParams.get('token') || '');
+      if (provided !== token) {
+        sendJson(res, 401, { error: 'Unauthorized: missing or invalid X-VibeCI-Token.' });
+        return;
+      }
+
+      const mask = (s: string) => engine.security.maskSecrets(s);
+
+      try {
+        // SSE real-time events
+        if (pathname === '/api/events' && method === 'GET') {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+          });
+          res.write(`data: ${JSON.stringify({ type: 'connected' })}\n\n`);
+          sseClients.add(res);
+          req.on('close', () => sseClients.delete(res));
+          return;
+        }
+
+        // Dashboard summary
+        if (pathname === '/api/dashboard' && method === 'GET') {
+          sendJson(res, 200, engine.getDashboardSummary(), mask);
+          return;
+        }
+
+        // Projects
+        if (pathname === '/api/projects' && method === 'GET') {
+          sendJson(res, 200, { projects: engine.projects.listProjects() }, mask);
+          return;
+        }
+        if (pathname === '/api/projects/connect-local' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const project = await engine.projects.connectLocalProject({
+            localPath: String(body.localPath ?? ''),
+            name: body.name ? String(body.name) : undefined,
+            frontendSubdir: body.frontendSubdir ? String(body.frontendSubdir) : undefined,
+            backendSubdir: body.backendSubdir ? String(body.backendSubdir) : undefined,
+          });
+          sendJson(res, 200, { project }, mask);
+          return;
+        }
+        if (pathname === '/api/projects/connect-github' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const project = await engine.projects.connectGithubRepository({
+            repoUrl: String(body.repoUrl ?? ''),
+            branch: body.branch ? String(body.branch) : undefined,
+            name: body.name ? String(body.name) : undefined,
+          });
+          sendJson(res, 200, { project }, mask);
+          return;
+        }
+
+        const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)(?:\/(.*))?$/);
+        if (projectMatch) {
+          const projectId = decodeURIComponent(projectMatch[1]);
+          const sub = projectMatch[2] || '';
+
+          if (sub === '' && method === 'GET') {
+            const p = engine.projects.getProject(projectId);
+            if (!p) return sendJson(res, 404, { error: 'Project not found' });
+            return sendJson(res, 200, { project: p }, mask);
+          }
+          if (sub === '' && method === 'DELETE') {
+            engine.projects.deleteProject(projectId);
+            return sendJson(res, 200, { ok: true });
+          }
+          if (sub === 'analyse' && method === 'POST') {
+            const p = await engine.projects.reanalyseProject(projectId);
+            return sendJson(res, 200, { project: p }, mask);
+          }
+          if (sub === 'pipeline/runs' && method === 'GET') {
+            return sendJson(res, 200, { runs: engine.pipelines.listRuns(projectId) }, mask);
+          }
+          if (sub === 'pipeline/run' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const run = await engine.pipelines.runPipeline({
+              projectId,
+              trigger: 'manual',
+              approveInstall: Boolean(body.approveInstall),
+              stageFilter: Array.isArray(body.stageFilter) ? (body.stageFilter as never) : undefined,
+            });
+            return sendJson(res, 200, { run }, mask);
+          }
+          if (sub === 'preview/start' && method === 'POST') {
+            const health = await engine.previews.startPreview(projectId);
+            return sendJson(res, 200, { preview: health }, mask);
+          }
+          if (sub === 'preview/stop' && method === 'POST') {
+            await engine.previews.stopPreview(projectId);
+            return sendJson(res, 200, { ok: true });
+          }
+          if (sub === 'preview/health' && method === 'GET') {
+            const health = await engine.previews.inspectPreview(projectId);
+            return sendJson(res, 200, { preview: health }, mask);
+          }
+          if (sub === 'issues' && method === 'GET') {
+            const project = engine.projects.getProject(projectId);
+            const issues = engine.diagnostics.listIssues(projectId);
+            const repairPrompt = engine.ai.buildCopyableRepairPrompt(project?.name ?? 'Project', issues);
+            return sendJson(res, 200, { issues, repairPrompt }, mask);
+          }
+          if (sub === 'ai/diagnose' && method === 'POST') {
+            const issues = engine.diagnostics.listIssues(projectId, true);
+            const diagnosis = await engine.ai.generateAiDiagnosis(projectId, issues);
+            return sendJson(res, 200, { diagnosis }, mask);
+          }
+          if (sub === 'fixes' && method === 'GET') {
+            return sendJson(res, 200, { fixes: engine.ai.listFixProposals(projectId) }, mask);
+          }
+          if (sub === 'fixes/propose' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const fix = engine.ai.proposeFix({
+              projectId,
+              issueId: body.issueId ? String(body.issueId) : null,
+              source: (body.source as 'ai' | 'mcp' | 'heuristic') || 'ai',
+              title: String(body.title ?? ''),
+              explanation: String(body.explanation ?? ''),
+              filePath: String(body.filePath ?? ''),
+              searchBlock: String(body.searchBlock ?? ''),
+              replaceBlock: String(body.replaceBlock ?? ''),
+            });
+            return sendJson(res, 200, { fix }, mask);
+          }
+          if (sub === 'deployment/review' && method === 'GET') {
+            const version = url.searchParams.get('version') ?? undefined;
+            const review = await engine.deployments.buildDeploymentReview(projectId, version);
+            return sendJson(res, 200, { review }, mask);
+          }
+          if (sub === 'deployment/diff' && method === 'GET') {
+            const file = url.searchParams.get('file') ?? undefined;
+            const diff = await engine.deployments.getExplicitGitDiff(projectId, file);
+            return sendJson(res, 200, { diff }, mask);
+          }
+          if (sub === 'deployment/execute' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const deployment = await engine.deployments.executeLocalDeployment({
+              projectId,
+              approvedByUser: Boolean(body.approvedByUser),
+              version: body.version ? String(body.version) : undefined,
+              target: body.target ? String(body.target) : undefined,
+            });
+            return sendJson(res, 200, { deployment }, mask);
+          }
+          if (sub === 'deployments' && method === 'GET') {
+            return sendJson(res, 200, engine.deployments.getDeploymentMemory(projectId), mask);
+          }
+          if (sub === 'deployments/compare' && method === 'GET') {
+            const from = url.searchParams.get('from') ?? '';
+            const to = url.searchParams.get('to') ?? '';
+            const comparison = await engine.deployments.compareDeployments(from, to);
+            return sendJson(res, 200, { comparison }, mask);
+          }
+          if (sub === 'rollback' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const result = await engine.rollbacks.rollbackToDeployment({
+              projectId,
+              targetDeploymentId: body.targetDeploymentId ? String(body.targetDeploymentId) : undefined,
+              approvedByUser: Boolean(body.approvedByUser),
+              acknowledgeDatabaseNotRolledBack: Boolean(body.acknowledgeDatabaseNotRolledBack),
+            });
+            return sendJson(res, 200, result, mask);
+          }
+          if (sub === 'security/scan' && method === 'POST') {
+            const p = engine.projects.getProject(projectId);
+            if (!p) return sendJson(res, 404, { error: 'Project not found' });
+            const findings = engine.security.scanProjectSecrets(p.localPath);
+            engine.db.insertAudit('user', 'security.scan', projectId, 'succeeded', `Secret scan found ${findings.length} finding(s)`);
+            return sendJson(res, 200, { findings }, mask);
+          }
+          if (sub.startsWith('report/') && method === 'GET') {
+            const format = sub.replace('report/', '');
+            const p = engine.projects.getProject(projectId);
+            if (!p) return sendJson(res, 404, { error: 'Project not found' });
+            const issues = engine.diagnostics.listIssues(projectId);
+            const mem = engine.deployments.getDeploymentMemory(projectId);
+            const reportData = {
+              generatedAt: new Date().toISOString(),
+              project: p,
+              latestRun: engine.pipelines.listRuns(projectId, 1)[0] ?? null,
+              previewHealth: await engine.previews.inspectPreview(projectId),
+              issues,
+              currentDeployment: mem.currentDeployment,
+              lastSuccessfulDeployment: mem.lastSuccessfulDeployment,
+              aiRecommendations: engine.ai.buildCopyableRepairPrompt(p.name, issues),
+            };
+            if (format === 'json') {
+              const txt = engine.reports.generateJson(reportData);
+              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+              return res.end(txt);
+            }
+            if (format === 'markdown' || format === 'md') {
+              const txt = engine.reports.generateMarkdown(reportData);
+              res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8' });
+              return res.end(txt);
+            }
+            const html = engine.reports.generateHtml(reportData);
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            return res.end(html);
+          }
+        }
+
+        // Pipeline cancel
+        const cancelMatch = pathname.match(/^\/api\/pipeline\/runs\/([^/]+)\/cancel$/);
+        if (cancelMatch && method === 'POST') {
+          await engine.pipelines.cancelRun(decodeURIComponent(cancelMatch[1]));
+          return sendJson(res, 200, { ok: true });
+        }
+
+        // Fix apply / reject
+        const fixApplyMatch = pathname.match(/^\/api\/fixes\/([^/]+)\/(apply|reject)$/);
+        if (fixApplyMatch && method === 'POST') {
+          const proposalId = decodeURIComponent(fixApplyMatch[1]);
+          if (fixApplyMatch[2] === 'reject') {
+            engine.ai.rejectFixProposal(proposalId);
+            return sendJson(res, 200, { ok: true });
+          }
+          const body = await readJsonBody(req);
+          const resApply = await engine.ai.applyFixProposal({
+            proposalId,
+            approvedByUser: Boolean(body.approvedByUser),
+            rerunValidation: body.rerunValidation !== false,
+          });
+          return sendJson(res, 200, resApply, mask);
+        }
+
+        // Deployment health check
+        const depHealthMatch = pathname.match(/^\/api\/deployments\/([^/]+)\/health$/);
+        if (depHealthMatch && method === 'GET') {
+          const h = await engine.deployments.checkDeploymentHealth(decodeURIComponent(depHealthMatch[1]));
+          return sendJson(res, 200, h, mask);
+        }
+
+        // AI Provider configs
+        if (pathname === '/api/ai/configs' && method === 'GET') {
+          return sendJson(res, 200, { configs: engine.ai.listConfigs() }, mask);
+        }
+        if (pathname === '/api/ai/configs' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const cfg = engine.ai.saveConfig({
+            id: body.id ? String(body.id) : undefined,
+            provider: (body.provider as never) || 'ollama',
+            model: String(body.model ?? 'llama3.2'),
+            endpoint: String(body.endpoint ?? 'http://127.0.0.1:11434'),
+            apiKey: body.apiKey ? String(body.apiKey) : undefined,
+            allowCodeSnippets: Boolean(body.allowCodeSnippets),
+            allowLogs: body.allowLogs !== false,
+            isActive: body.isActive !== false,
+          });
+          return sendJson(res, 200, { config: cfg }, mask);
+        }
+        if (pathname === '/api/ai/test' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const result = await engine.ai.testConnection(body.configId ? String(body.configId) : undefined);
+          return sendJson(res, 200, result, mask);
+        }
+
+        // Local MCP invoke bridge (authenticated)
+        if (pathname === '/api/mcp/call' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const result = await handleMcpToolCall(
+            engine,
+            String(body.toolName ?? ''),
+            (body.arguments as Record<string, unknown>) ?? {}
+          );
+          return sendJson(res, 200, { result }, mask);
+        }
+
+        // Audit logs
+        if (pathname === '/api/audit-logs' && method === 'GET') {
+          return sendJson(res, 200, { logs: engine.getAuditLogs(120) }, mask);
+        }
+
+        sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
+      } catch (err) {
+        const msg = engine.security.maskSecrets((err as Error).message || 'Internal error');
+        const status = msg.startsWith('Permission denied') || msg.startsWith('Security violation') ? 403 : 400;
+        sendJson(res, status, { error: msg });
+      }
+      return;
+    }
+
+    // Serve static React dashboard UI from ui/dist
+    if (fs.existsSync(uiDistDir)) {
+      const requested = pathname === '/' ? '/index.html' : pathname;
+      const safeRel = path.normalize(requested).replace(/^(\.\.[/\\])+/, '');
+      let filePath = path.join(uiDistDir, safeRel);
+      if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        filePath = path.join(uiDistDir, 'index.html');
+      }
+      if (fs.existsSync(filePath)) {
+        const ext = path.extname(filePath).toLowerCase();
+        res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream' });
+        fs.createReadStream(filePath).pipe(res);
+        return;
+      }
+    }
+
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('VibeCI local engine is running. Build the UI with `npm run build:ui` to access the web dashboard.');
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => resolve());
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+
+  return {
+    server,
+    token,
+    port: actualPort,
+    url: `http://127.0.0.1:${actualPort}`,
+    close: async () => {
+      unsubscribe();
+      for (const c of sseClients) c.end();
+      sseClients.clear();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
