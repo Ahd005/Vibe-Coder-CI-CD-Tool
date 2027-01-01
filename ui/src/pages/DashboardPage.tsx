@@ -259,9 +259,14 @@ export function DashboardPage({
               <h2>Open issues ({openIssues.length})</h2>
               <span className="spacer" />
               {openIssues.length > 0 && (
-                <button type="button" className="text-link-btn" onClick={() => onNavigate('issues')}>
-                  View all issues
-                </button>
+                <div className="row" style={{ gap: 8 }}>
+                  <button type="button" className="text-link-btn" onClick={() => onNavigate('ai')}>
+                    Ask AI to explain
+                  </button>
+                  <button type="button" className="text-link-btn" onClick={() => onNavigate('issues')}>
+                    View all issues
+                  </button>
+                </div>
               )}
             </div>
 

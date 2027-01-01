@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CheckCircle2, FileDiff, RefreshCw, Rocket, XCircle } from 'lucide-react';
+import { FileDiff, RefreshCw, Rocket, XCircle } from 'lucide-react';
 import { apiRequest } from '../api';
 import { statusPill } from './DashboardPage';
 
@@ -20,7 +20,7 @@ export function DeploymentsPage({
   const [diffText, setDiffText] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  if (!activeProject) return <div className="card">Select a project to review and approve a local deployment.</div>;
+  if (!activeProject) return <div className="card">Select a project to review changes before deploying.</div>;
 
   const loadDiff = async () => {
     const res = await apiRequest(`/api/projects/${activeProject.id}/deployment/diff`);
@@ -28,7 +28,7 @@ export function DeploymentsPage({
   };
 
   const approveAndDeploy = async () => {
-    if (!window.confirm(`Approve and execute local deployment ${version || review?.version} for "${activeProject.name}"?`)) {
+    if (!window.confirm(`Approve and deploy ${version || review?.version} for "${activeProject.name}" locally?`)) {
       return;
     }
     setBusy(true);
@@ -42,10 +42,10 @@ export function DeploymentsPage({
       });
       await onDeployed();
       if (res.attempt.status === 'succeeded') {
-        onNotify(`Release ${res.release.version} activated on ${res.release.deployUrl || 'snapshot'}.`, 'ok');
+        onNotify(`Release ${res.release.version} is live on ${res.release.deployUrl || 'snapshot'}.`, 'ok');
       } else {
         onNotify(
-          `Attempt ${res.attempt.version} FAILED. Active release ${res.activeRelease?.version ?? 'none'} remained untouched.`,
+          `Attempt ${res.attempt.version} failed health check. Your previous active release (${res.activeRelease?.version ?? 'none'}) stayed running.`,
           'err'
         );
       }
@@ -61,19 +61,19 @@ export function DeploymentsPage({
     <>
       <div className="page-header">
         <div>
-          <h1>Change Inspection &amp; Deployment Review</h1>
-          <p>Candidate artifacts are staged (excluding .env/secrets) and health-checked BEFORE touching the active release.</p>
+          <h1>Deploy review</h1>
+          <p>Review what changed before activating a new local release. New releases are health-checked before traffic switches over.</p>
         </div>
         <div className="row">
           <input
             className="input"
-            style={{ width: 160 }}
+            style={{ width: 140 }}
             placeholder={review?.version || 'v1.0.1'}
             value={version}
             onChange={(e) => setVersion(e.target.value)}
           />
-          <button className="btn" disabled={busy} onClick={() => onRefreshReview(version || undefined)}>
-            <RefreshCw size={14} /> Review Again
+          <button type="button" className="btn" disabled={busy} onClick={() => onRefreshReview(version || undefined)}>
+            <RefreshCw size={14} /> Refresh review
           </button>
         </div>
       </div>
@@ -82,7 +82,7 @@ export function DeploymentsPage({
         <>
           <div className="grid-2">
             <div className="card">
-              <h2>A. Project Changes</h2>
+              <h2>Changed files</h2>
               <div className="row">
                 <span className="pill pill-ok">+{review.changes.addedFiles.length} added</span>
                 <span className="pill pill-warn">~{review.changes.modifiedFiles.length} modified</span>
@@ -94,28 +94,43 @@ export function DeploymentsPage({
                 {review.changes.deletedFiles.slice(0, 8).map((f: string) => <div key={f}>D {f}</div>)}
               </div>
               {review.changes.migrationChanges.length > 0 && (
-                <div className="banner banner-warn">Migration changes: {review.changes.migrationChanges.join(', ')}</div>
+                <div className="banner banner-warn">Migration files changed: {review.changes.migrationChanges.join(', ')}</div>
               )}
               <div>
-                <button className="btn" onClick={loadDiff}>
-                  <FileDiff size={14} /> Show Code Diff (On Request Only)
+                <button type="button" className="btn btn-sm" onClick={loadDiff}>
+                  <FileDiff size={14} /> Show code diff
                 </button>
               </div>
               {diffText !== null && <div className="log-box">{diffText}</div>}
             </div>
 
             <div className="card">
-              <h2>B. Quality &amp; Application Preview</h2>
-              <div className="row">
-                <span>Readiness: {statusPill(review.quality.productionReadiness)}</span>
-                <span>Build: {statusPill(review.quality.buildPassed ? 'passed' : 'failed')}</span>
-                <span>Tests: {statusPill(review.quality.testsPassed ? 'passed' : 'failed')}</span>
-                <span>Security: {statusPill(review.quality.securityPassed ? 'passed' : 'failed')}</span>
-              </div>
-              <div className="row">
-                <span>Frontend: {statusPill(review.previewHealth.frontendStatus)}</span>
-                <span>Backend: {statusPill(review.previewHealth.backendStatus)}</span>
-                <span>DB: {statusPill(review.previewHealth.databaseStatus)}</span>
+              <h2>Quality &amp; preview checks</h2>
+              <div className="list-rows">
+                <div className="list-row">
+                  <span>Overall readiness</span>
+                  {statusPill(review.quality.productionReadiness)}
+                </div>
+                <div className="list-row">
+                  <span>Build</span>
+                  {statusPill(review.quality.buildPassed ? 'passed' : 'failed')}
+                </div>
+                <div className="list-row">
+                  <span>Tests</span>
+                  {statusPill(review.quality.testsPassed ? 'passed' : 'failed')}
+                </div>
+                <div className="list-row">
+                  <span>Security scan</span>
+                  {statusPill(review.quality.securityPassed ? 'passed' : 'failed')}
+                </div>
+                <div className="list-row">
+                  <span>Preview (frontend / backend / DB)</span>
+                  <div className="row" style={{ gap: 6 }}>
+                    {statusPill(review.previewHealth.frontendStatus)}
+                    {statusPill(review.previewHealth.backendStatus)}
+                    {statusPill(review.previewHealth.databaseStatus)}
+                  </div>
+                </div>
               </div>
               {review.quality.warnings.map((w: string, idx: number) => (
                 <div key={idx} className="banner banner-warn">{w}</div>
@@ -124,32 +139,32 @@ export function DeploymentsPage({
           </div>
 
           <div className="card">
-            <h2>C. Deployment Plan &amp; Rollback Strategy</h2>
+            <h2>Release plan &amp; approval</h2>
             <table className="table">
               <tbody>
                 <tr><th>Target</th><td>{review.plan.deploymentTarget}</td></tr>
-                <tr><th>Version &amp; Commit</th><td className="mono">{version || review.plan.version} ({review.plan.commitHash})</td></tr>
+                <tr><th>Version &amp; commit</th><td className="mono">{version || review.plan.version} ({review.plan.commitHash})</td></tr>
                 <tr><th>Environment</th><td>{review.plan.envStatus}</td></tr>
-                <tr><th>Migration Plan</th><td>{review.plan.migrationPlan}</td></tr>
-                <tr><th>Backup &amp; Rollback</th><td>{review.plan.rollbackPlan}</td></tr>
-                <tr><th>Estimated Impact</th><td>{review.plan.estimatedImpact}</td></tr>
+                <tr><th>Database migrations</th><td>{review.plan.migrationPlan}</td></tr>
+                <tr><th>Rollback protection</th><td>{review.plan.rollbackPlan}</td></tr>
+                <tr><th>Expected impact</th><td>{review.plan.estimatedImpact}</td></tr>
               </tbody>
             </table>
             {review.plan.remainingRisks.length > 0 && (
               <div className="banner banner-err">
-                <strong>Remaining Risks:</strong> {review.plan.remainingRisks.join(' · ')}
+                <strong>Risks to review:</strong> {review.plan.remainingRisks.join(' ')}
               </div>
             )}
 
-            <div className="row" style={{ marginTop: 10 }}>
-              <button className="btn btn-success" disabled={busy} onClick={approveAndDeploy}>
-                <Rocket size={15} /> {busy ? 'Deploying...' : 'APPROVE AND DEPLOY'}
+            <div className="row" style={{ marginTop: 6 }}>
+              <button type="button" className="btn btn-primary" disabled={busy} onClick={approveAndDeploy}>
+                <Rocket size={15} /> {busy ? 'Deploying...' : 'Approve and deploy'}
               </button>
-              <button className="btn" disabled={busy} onClick={() => onRefreshReview(version || undefined)}>
-                <CheckCircle2 size={15} /> REVIEW AGAIN
+              <button type="button" className="btn" disabled={busy} onClick={() => onRefreshReview(version || undefined)}>
+                <RefreshCw size={14} /> Check again
               </button>
-              <button className="btn btn-danger" disabled={busy} onClick={() => onNotify('Deployment cancelled. No changes were deployed.', 'ok')}>
-                <XCircle size={15} /> CANCEL DEPLOYMENT
+              <button type="button" className="btn btn-danger" onClick={() => onNotify('Deployment cancelled. Nothing was changed.', 'ok')}>
+                <XCircle size={14} /> Cancel
               </button>
             </div>
           </div>

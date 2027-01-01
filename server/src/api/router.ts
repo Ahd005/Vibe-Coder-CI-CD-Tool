@@ -582,7 +582,17 @@ export async function startLocalApiServer(options: {
         }
         if (pathname === '/api/ai/test' && method === 'POST') {
           const body = await readJsonBody(req);
-          const result = await engine.ai.testConnection(body.configId ? String(body.configId) : undefined);
+          const result = await engine.ai.testConnection(
+            body.configId ? String(body.configId) : undefined,
+            body.provider
+              ? {
+                  provider: body.provider as never,
+                  model: body.model ? String(body.model) : undefined,
+                  endpoint: body.endpoint ? String(body.endpoint) : undefined,
+                  apiKey: body.apiKey ? String(body.apiKey) : undefined,
+                }
+              : undefined
+          );
           return sendJson(res, 200, result, mask);
         }
 

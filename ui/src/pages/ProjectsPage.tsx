@@ -42,7 +42,7 @@ export function ProjectsPage({
       onSelectProject(res.project.id);
       setLocalPath('');
       setLocalName('');
-      onNotify(`Connected & analysed "${res.project.name}" (read-only).`, 'ok');
+      onNotify(`Connected "${res.project.name}" and inspected its files (read-only).`, 'ok');
     } catch (err: any) {
       onNotify(err.message, 'err');
     } finally {
@@ -63,7 +63,7 @@ export function ProjectsPage({
       onSelectProject(res.project.id);
       setRepoUrl('');
       setBranch('');
-      onNotify(`Cloned & analysed "${res.project.name}" locally (Git hooks disabled).`, 'ok');
+      onNotify(`Cloned "${res.project.name}" locally with Git hooks disabled.`, 'ok');
     } catch (err: any) {
       onNotify(err.message, 'err');
     } finally {
@@ -74,9 +74,9 @@ export function ProjectsPage({
   const reanalyse = async (id: string) => {
     setBusy(true);
     try {
-      await apiRequest(`/api/projects/${id}/analyse`, { method: 'POST' });
+      await apiRequest(`/api/projects/${id}/analyse`, { method: 'POST', body: '{}' });
       await onRefresh();
-      onNotify('Read-only project analysis updated.', 'ok');
+      onNotify('Project scan updated.', 'ok');
     } catch (err: any) {
       onNotify(err.message, 'err');
     } finally {
@@ -85,7 +85,7 @@ export function ProjectsPage({
   };
 
   const disconnect = async (id: string, name: string) => {
-    if (!window.confirm(`Disconnect "${name}" from VibeCI? Your project files on disk will NOT be deleted.`)) return;
+    if (!window.confirm(`Disconnect "${name}" from VibeCI? Your files on disk stay untouched.`)) return;
     await apiRequest(`/api/projects/${id}`, { method: 'DELETE' });
     await onRefresh();
     onNotify(`Disconnected "${name}".`, 'ok');
@@ -97,50 +97,55 @@ export function ProjectsPage({
     <>
       <div className="page-header">
         <div>
-          <h1>Projects &amp; Intelligent Analysis</h1>
-          <p>Connect a local folder or GitHub repository. Initial inspection is 100% read-only and never auto-runs scripts.</p>
+          <h1>Projects</h1>
+          <p>Connect a folder on your computer or a GitHub repository. Scanning is read-only and never runs scripts automatically.</p>
         </div>
       </div>
 
       <div className="grid-2">
         <form className="card" onSubmit={connectLocal}>
-          <h2><FolderGit2 size={16} /> Connect Local Project Folder</h2>
+          <h2><FolderGit2 size={16} /> Connect local folder</h2>
           <input
             className="input"
-            placeholder="Absolute folder path (e.g. C:\Projects\my-vibe-app)"
+            placeholder="Folder path (e.g. C:\Users\you\Desktop\my-app)"
             value={localPath}
             onChange={(e) => setLocalPath(e.target.value)}
             required
           />
           <input
             className="input"
-            placeholder="Display name (optional)"
+            placeholder="Project name (optional)"
             value={localName}
             onChange={(e) => setLocalName(e.target.value)}
           />
-          <div className="row">
-            <input
-              className="input"
-              style={{ flex: 1 }}
-              placeholder="Frontend subdir (optional, monorepo)"
-              value={frontendSubdir}
-              onChange={(e) => setFrontendSubdir(e.target.value)}
-            />
-            <input
-              className="input"
-              style={{ flex: 1 }}
-              placeholder="Backend subdir (optional, monorepo)"
-              value={backendSubdir}
-              onChange={(e) => setBackendSubdir(e.target.value)}
-            />
+          <details>
+            <summary className="details-summary">Monorepo subfolders (optional)</summary>
+            <div className="row" style={{ marginTop: 8 }}>
+              <input
+                className="input"
+                style={{ flex: 1 }}
+                placeholder="Frontend folder (e.g. storefront)"
+                value={frontendSubdir}
+                onChange={(e) => setFrontendSubdir(e.target.value)}
+              />
+              <input
+                className="input"
+                style={{ flex: 1 }}
+                placeholder="Backend folder (e.g. server)"
+                value={backendSubdir}
+                onChange={(e) => setBackendSubdir(e.target.value)}
+              />
+            </div>
+          </details>
+          <div>
+            <button type="submit" className="btn btn-primary" disabled={busy}>
+              Connect folder
+            </button>
           </div>
-          <button className="btn btn-primary" disabled={busy}>
-            Connect &amp; Inspect Folder
-          </button>
         </form>
 
         <form className="card" onSubmit={connectGithub}>
-          <h2><Github size={16} /> Connect GitHub Repository</h2>
+          <h2><Github size={16} /> Clone GitHub repository</h2>
           <input
             className="input"
             placeholder="https://github.com/owner/repository"
@@ -150,36 +155,38 @@ export function ProjectsPage({
           />
           <input
             className="input"
-            placeholder="Branch name (optional, defaults to repo default)"
+            placeholder="Branch (optional)"
             value={branch}
             onChange={(e) => setBranch(e.target.value)}
           />
-          <p className="muted" style={{ margin: 0, fontSize: 12 }}>
-            Clones locally using Git with repository hooks disabled. Source code is never uploaded to external services.
+          <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
+            Cloned into your local VibeCI workspace with repository hooks disabled.
           </p>
-          <button className="btn btn-primary" disabled={busy}>
-            Clone &amp; Inspect Repository
-          </button>
+          <div>
+            <button type="submit" className="btn" disabled={busy}>
+              Clone repository
+            </button>
+          </div>
         </form>
       </div>
 
       <div className="card">
-        <h2>Connected Projects ({projects.length})</h2>
+        <h2>Connected projects ({projects.length})</h2>
         {projects.length === 0 ? (
-          <p className="muted">No projects connected yet.</p>
+          <p className="muted" style={{ margin: 0 }}>No projects connected yet.</p>
         ) : (
           <table className="table">
             <thead>
               <tr>
                 <th>Project</th>
-                <th>Source / Git</th>
-                <th>Stack</th>
+                <th>Source</th>
+                <th>Detected stack</th>
                 <th>Actions</th>
               </tr>
             </thead>
             <tbody>
               {projects.map((p) => (
-                <tr key={p.id} style={{ background: p.id === activeProject?.id ? 'rgba(99,102,241,0.08)' : undefined }}>
+                <tr key={p.id} style={{ background: p.id === activeProject?.id ? 'var(--surface-subtle)' : undefined }}>
                   <td>
                     <strong style={{ cursor: 'pointer' }} onClick={() => onSelectProject(p.id)}>
                       {p.name}
@@ -188,25 +195,29 @@ export function ProjectsPage({
                   </td>
                   <td>
                     {statusPill(p.sourceType)}
-                    <div className="mono muted">{p.isGitRepo ? `${p.gitBranch} @ ${p.gitCommit}` : 'Non-Git folder'}</div>
+                    <div className="mono muted" style={{ marginTop: 4 }}>
+                      {p.isGitRepo ? `${p.gitBranch} @ ${p.gitCommit}` : 'Local folder'}
+                    </div>
                   </td>
                   <td>
-                    <div className="row">
+                    <div className="row" style={{ gap: 6 }}>
                       {(p.analysis?.frameworks ?? []).slice(0, 4).map((f: string) => (
-                        <span key={f} className="pill pill-info">{f}</span>
+                        <span key={f} className="pill pill-neutral">{f}</span>
                       ))}
                       {(p.analysis?.databases ?? []).map((d: string) => (
-                        <span key={d} className="pill pill-neutral">{d}</span>
+                        <span key={d} className="pill pill-info">{d}</span>
                       ))}
                     </div>
                   </td>
                   <td>
-                    <div className="row">
-                      <button className="btn" onClick={() => onSelectProject(p.id)}>Select</button>
-                      <button className="btn" disabled={busy} onClick={() => reanalyse(p.id)}>
-                        <RefreshCw size={13} /> Re-analyse
+                    <div className="row" style={{ gap: 6 }}>
+                      <button type="button" className="btn btn-sm" onClick={() => onSelectProject(p.id)}>
+                        {p.id === activeProject?.id ? 'Active' : 'Select'}
                       </button>
-                      <button className="btn" onClick={() => disconnect(p.id, p.name)}>
+                      <button type="button" className="btn btn-sm" disabled={busy} onClick={() => reanalyse(p.id)}>
+                        <RefreshCw size={13} /> Rescan
+                      </button>
+                      <button type="button" className="btn btn-sm" aria-label={`Disconnect ${p.name}`} onClick={() => disconnect(p.id, p.name)}>
                         <Trash2 size={13} />
                       </button>
                     </div>
@@ -220,52 +231,58 @@ export function ProjectsPage({
 
       {activeProject && analysis && (
         <div className="card">
-          <h2>Architecture Inspection — {activeProject.name}</h2>
+          <h2>What VibeCI found in {activeProject.name}</h2>
           <p style={{ margin: 0 }}>{analysis.architectureSummary}</p>
-          <div className="row">
+          <div className="row" style={{ gap: 6 }}>
             {(analysis.frameworkSupport ?? []).map((fw: any) => (
               <span key={fw.name} className={`pill ${fw.supportLevel === 'first_class' ? 'pill-ok' : 'pill-warn'}`} title={fw.note}>
-                {fw.name} · {fw.supportLevel === 'first_class' ? 'First-Class Supported' : 'Detected Only'}
+                {fw.name} ({fw.supportLevel === 'first_class' ? 'supported' : 'detected only'})
               </span>
             ))}
             {(analysis.databaseIsolationSupport ?? []).map((db: any) => (
               <span key={db.database} className={`pill ${db.ready ? 'pill-ok' : 'pill-warn'}`} title={db.note}>
-                DB: {db.database} ({db.ready ? 'Isolated Ready' : 'Not Configured / External'})
+                {db.database}: {db.ready ? 'isolated test DB ready' : 'needs test DB setup'}
               </span>
             ))}
           </div>
-          <div className="grid-2">
+
+          <div className="grid-2" style={{ marginTop: 4 }}>
             <div>
-              <h3>Detected Pipeline Commands</h3>
+              <h3>Commands VibeCI can run</h3>
               {analysis.detectedCommands.length === 0 ? (
-                <p className="muted">No build/test/start commands detected.</p>
+                <p className="muted">No build, test, or start scripts detected.</p>
               ) : (
-                analysis.detectedCommands.map((c: any) => (
-                  <div key={c.id} className="row" style={{ marginTop: 6 }}>
-                    <span className="pill pill-info">{c.stageType}</span>
-                    <strong>{c.label}</strong>
-                    <code className="mono muted">{c.command} {c.args.join(' ')}</code>
-                  </div>
-                ))
+                <div className="list-rows" style={{ marginTop: 6 }}>
+                  {analysis.detectedCommands.map((c: any) => (
+                    <div key={c.id} className="list-row">
+                      <div>
+                        <div style={{ fontWeight: 550 }}>{c.label}</div>
+                        <code className="mono muted">{c.command} {c.args.join(' ')}</code>
+                      </div>
+                      <span className="pill pill-neutral">{c.stageType}</span>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
+
             <div>
-              <h3>Detected API Routes ({analysis.apiRoutes.length}) &amp; Env Vars ({analysis.envReferences.length})</h3>
-              <div className="row" style={{ marginTop: 6 }}>
-                {analysis.apiRoutes.slice(0, 10).map((r: any, idx: number) => (
+              <h3>API routes ({analysis.apiRoutes.length}) &amp; env names ({analysis.envReferences.length})</h3>
+              <div className="row" style={{ marginTop: 8, gap: 6 }}>
+                {analysis.apiRoutes.slice(0, 12).map((r: any, idx: number) => (
                   <span key={idx} className="pill pill-neutral mono">{r.method} {r.path}</span>
                 ))}
               </div>
               {analysis.envReferences.length > 0 && (
-                <div className="muted mono" style={{ marginTop: 8 }}>
-                  Env refs (names only): {analysis.envReferences.join(', ')}
+                <div className="muted mono" style={{ marginTop: 10 }}>
+                  Env variable names: {analysis.envReferences.join(', ')}
                 </div>
               )}
               {analysis.missingConfigurations.length > 0 && (
-                <div style={{ marginTop: 10 }}>
-                  <strong style={{ fontSize: 13 }}>Recommendations:</strong>
+                <div style={{ marginTop: 12 }}>
+                  <strong style={{ fontSize: 13 }}>Suggestions</strong>
                   {analysis.missingConfigurations.map((mc: any, idx: number) => (
-                    <div key={idx} className="muted" style={{ marginTop: 4 }}>
+                    <div key={idx} className="muted" style={{ marginTop: 6, fontSize: 13 }}>
                       {statusPill(mc.severity)} <strong>{mc.item}:</strong> {mc.recommendation}
                     </div>
                   ))}

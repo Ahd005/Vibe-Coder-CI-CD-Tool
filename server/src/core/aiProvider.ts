@@ -137,7 +137,49 @@ export class AiIntegrationManager {
     return all.find((c) => c.id === id)!;
   }
 
-  public async testConnection(configId?: string): Promise<{ ok: boolean; latencyMs: number; message: string }> {
+  private normalizeEndpoint(provider: AiProviderConfig['provider'], rawEndpoint: string): string {
+    const trimmed = (rawEndpoint || '').trim().replace(/\/+$/, '');
+    if (provider === 'gemini') {
+      if (!trimmed) return 'https://generativelanguage.googleapis.com/v1beta';
+      return /\/v1(?:beta)?$/i.test(trimmed) ? trimmed : `${trimmed}/v1beta`;
+    }
+    if (provider === 'openai') {
+      if (!trimmed) return 'https://api.openai.com/v1';
+      return /\/v1$/i.test(trimmed) ? trimmed : `${trimmed}/v1`;
+    }
+    if (provider === 'claude') {
+      if (!trimmed) return 'https://api.anthropic.com';
+      return trimmed.replace(/\/v1$/i, '');
+    }
+    if (provider === 'ollama') {
+      return trimmed || 'http://127.0.0.1:11434';
+    }
+    return trimmed;
+  }
+
+  private async extractProviderError(res: Response): Promise<string> {
+    try {
+      const text = await res.text();
+      if (!text) return `HTTP ${res.status}`;
+      try {
+        const parsed = JSON.parse(text) as { error?: { message?: string } | string; message?: string };
+        const msg =
+          typeof parsed.error === 'string'
+            ? parsed.error
+            : parsed.error?.message || parsed.message || text.slice(0, 180);
+        return `HTTP ${res.status}: ${this.security.maskSecrets(String(msg))}`;
+      } catch {
+        return `HTTP ${res.status}: ${this.security.maskSecrets(text.slice(0, 180))}`;
+      }
+    } catch {
+      return `HTTP ${res.status}`;
+    }
+  }
+
+  public async testConnection(
+    configId?: string,
+    override?: { provider?: AiProviderConfig['provider']; model?: string; endpoint?: string; apiKey?: string }
+  ): Promise<{ ok: boolean; latencyMs: number; message: string; availableModels?: string[] }> {
     let cfg: (AiProviderConfig & { decryptedApiKey?: string }) | null;
     if (configId) {
       const row = await this.repo.get('SELECT * FROM ai_provider_configs WHERE id = ?', [configId]);
@@ -150,39 +192,81 @@ export class AiIntegrationManager {
       cfg = await this.getActiveConfig();
     }
 
-    if (!cfg) return { ok: false, latencyMs: 0, message: 'No active AI provider configured.' };
+    const provider = override?.provider ?? cfg?.provider;
+    const model = (override?.model ?? cfg?.model ?? '').trim();
+    const endpoint = provider ? this.normalizeEndpoint(provider, override?.endpoint ?? cfg?.endpoint ?? '') : '';
+    const apiKey = (override?.apiKey && override.apiKey.trim()) ? override.apiKey.trim() : cfg?.decryptedApiKey;
+
+    if (!provider || !endpoint) {
+      return { ok: false, latencyMs: 0, message: 'Choose a provider and enter your API key first.' };
+    }
+    if (provider !== 'ollama' && !apiKey) {
+      return { ok: false, latencyMs: 0, message: `Missing API key for ${provider}. Paste your API key and save it first.` };
+    }
 
     const start = Date.now();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), 10000);
     try {
-      let url = cfg.endpoint.replace(/\/$/, '');
+      let url = endpoint;
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (cfg.provider === 'ollama') url = `${url}/api/tags`;
-      else if (cfg.provider === 'gemini') url = `${url}/models?key=${encodeURIComponent(cfg.decryptedApiKey ?? '')}`;
-      else if (cfg.provider === 'claude') {
-        url = `${url}/v1/models`;
-        if (cfg.decryptedApiKey) headers['x-api-key'] = cfg.decryptedApiKey;
+      if (provider === 'ollama') {
+        url = `${endpoint}/api/tags`;
+      } else if (provider === 'gemini') {
+        url = `${endpoint}/models`;
+        if (apiKey) headers['x-goog-api-key'] = apiKey;
+      } else if (provider === 'claude') {
+        url = `${endpoint}/v1/models`;
+        if (apiKey) headers['x-api-key'] = apiKey;
         headers['anthropic-version'] = '2023-06-01';
       } else {
-        url = `${url}/models`;
-        if (cfg.decryptedApiKey) headers['Authorization'] = `Bearer ${cfg.decryptedApiKey}`;
+        url = `${endpoint}/models`;
+        if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
       }
       const res = await fetch(url, { method: 'GET', headers, signal: controller.signal });
       clearTimeout(timer);
+      if (!res.ok) {
+        const detail = await this.extractProviderError(res);
+        return {
+          ok: false,
+          latencyMs: Date.now() - start,
+          message: `${provider} rejected the request (${detail}). Check your API key and endpoint.`,
+        };
+      }
+      let availableModels: string[] | undefined;
+      try {
+        const data = (await res.json()) as {
+          models?: Array<{ name?: string }>;
+          data?: Array<{ id?: string }>;
+        };
+        if (Array.isArray(data.models)) {
+          availableModels = data.models
+            .map((m) => String(m.name || '').replace(/^models\//, ''))
+            .filter(Boolean)
+            .slice(0, 12);
+        } else if (Array.isArray(data.data)) {
+          availableModels = data.data.map((m) => String(m.id || '')).filter(Boolean).slice(0, 12);
+        }
+      } catch {
+        // ignore non-JSON body
+      }
       return {
-        ok: res.ok,
+        ok: true,
         latencyMs: Date.now() - start,
-        message: res.ok
-          ? `Connected to ${cfg.provider} (${cfg.model}) successfully (HTTP ${res.status}).`
-          : `Provider responded with HTTP ${res.status}. Verify endpoint and credentials.`,
+        message: `Connected to ${provider}${model ? ` (${model})` : ''} in ${Date.now() - start} ms.`,
+        availableModels,
       };
     } catch (err) {
       clearTimeout(timer);
+      const raw = (err as Error).message || 'Network error';
+      const hint =
+        provider === 'ollama' && /ECONNREFUSED|fetch failed/i.test(raw)
+          ? ' Make sure Ollama is running locally (ollama serve).'
+          : '';
       return {
         ok: false,
         latencyMs: Date.now() - start,
-        message: `Connection failed: ${this.security.maskSecrets((err as Error).message)}`,
+        message: `Could not reach ${provider}: ${this.security.maskSecrets(raw)}.${hint}`,
       };
     }
   }
@@ -216,7 +300,7 @@ export class AiIntegrationManager {
     return this.security.maskSecrets(lines.join('\n'));
   }
 
-  public async generateAiDiagnosis(projectId: string, issues: DiagnosticIssue[]): Promise<{ provider: string; summary: string }> {
+  public async generateAiDiagnosis(projectId: string, issues: DiagnosticIssue[]): Promise<{ provider: string; summary: string; ok: boolean }> {
     const project = await this.projects.getProject(projectId);
     if (!project) throw new Error(`Project not found: ${projectId}`);
     const prompt = this.buildCopyableRepairPrompt(project.name, issues, project.analysis?.frameworks ?? []);
@@ -224,27 +308,44 @@ export class AiIntegrationManager {
 
     if (!cfg) {
       return {
-        provider: 'local-deterministic',
-        summary: `No external LLM configured. Generated local structured repair brief for ${issues.length} issue(s):\n\n${prompt}`,
+        provider: 'local-summary',
+        ok: true,
+        summary: `No AI API key configured yet. Here is the local structured repair brief for ${issues.length} issue(s):\n\n${prompt}`,
       };
     }
 
+    const endpoint = this.normalizeEndpoint(cfg.provider, cfg.endpoint);
+    if (cfg.provider !== 'ollama' && !cfg.decryptedApiKey) {
+      return {
+        provider: `${cfg.provider}:missing-key`,
+        ok: false,
+        summary: `Your ${cfg.provider} provider has no API key saved yet. Paste your API key, click "Save & test connection", and try again.\n\nLocal repair prompt you can still copy right now:\n\n${prompt}`,
+      };
+    }
+
+    const systemInstruction =
+      'You are helping a developer understand and fix build, test, and preview problems in plain English. Keep it concise: (1) explain what broke in simple terms, (2) give the smallest safe fix, (3) state how to verify it. Never invent facts not in the report.';
     const sanitizedPrompt = cfg.allowLogs
       ? prompt
-      : `Project ${project.name} has ${issues.length} issue(s) in categories: ${issues.map((i) => i.category).join(', ')}.`;
+      : `Project "${project.name}" (${(project.analysis?.frameworks ?? []).join(', ') || 'Node.js'}) has ${issues.length} open issue(s) in categories: ${issues.map((i) => i.category).join(', ')}.`;
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
     try {
+      let res: Response;
       let reply = '';
       if (cfg.provider === 'ollama') {
-        const res = await fetch(`${cfg.endpoint.replace(/\/$/, '')}/api/generate`, {
+        res = await fetch(`${endpoint}/api/generate`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model: cfg.model, prompt: sanitizedPrompt, stream: false }),
+          body: JSON.stringify({ model: cfg.model, system: systemInstruction, prompt: sanitizedPrompt, stream: false }),
+          signal: controller.signal,
         });
+        if (!res.ok) throw new Error(await this.extractProviderError(res));
         const data = (await res.json()) as { response?: string };
         reply = data.response ?? '';
       } else if (cfg.provider === 'openai' || cfg.provider === 'openai-compatible') {
-        const res = await fetch(`${cfg.endpoint.replace(/\/$/, '')}/chat/completions`, {
+        res = await fetch(`${endpoint}/chat/completions`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -253,28 +354,33 @@ export class AiIntegrationManager {
           body: JSON.stringify({
             model: cfg.model,
             messages: [
-              { role: 'system', content: 'You are a concise senior DevOps & debugging engineer. Clearly label hypotheses vs facts.' },
+              { role: 'system', content: systemInstruction },
               { role: 'user', content: sanitizedPrompt },
             ],
           }),
+          signal: controller.signal,
         });
+        if (!res.ok) throw new Error(await this.extractProviderError(res));
         const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
         reply = data.choices?.[0]?.message?.content ?? '';
       } else if (cfg.provider === 'gemini') {
-        const res = await fetch(
-          `${cfg.endpoint.replace(/\/$/, '')}/models/${encodeURIComponent(cfg.model)}:generateContent?key=${encodeURIComponent(
-            cfg.decryptedApiKey ?? ''
-          )}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ contents: [{ parts: [{ text: sanitizedPrompt }] }] }),
-          }
-        );
+        res = await fetch(`${endpoint}/models/${encodeURIComponent(cfg.model)}:generateContent`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': cfg.decryptedApiKey ?? '',
+          },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemInstruction }] },
+            contents: [{ parts: [{ text: sanitizedPrompt }] }],
+          }),
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(await this.extractProviderError(res));
         const data = (await res.json()) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
         reply = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
       } else if (cfg.provider === 'claude') {
-        const res = await fetch(`${cfg.endpoint.replace(/\/$/, '')}/v1/messages`, {
+        res = await fetch(`${endpoint}/v1/messages`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -283,22 +389,28 @@ export class AiIntegrationManager {
           },
           body: JSON.stringify({
             model: cfg.model,
-            max_tokens: 1024,
+            max_tokens: 1200,
+            system: systemInstruction,
             messages: [{ role: 'user', content: sanitizedPrompt }],
           }),
+          signal: controller.signal,
         });
+        if (!res.ok) throw new Error(await this.extractProviderError(res));
         const data = (await res.json()) as { content?: Array<{ text?: string }> };
         reply = data.content?.[0]?.text ?? '';
       }
-      if (reply) return { provider: `${cfg.provider}:${cfg.model}`, summary: this.security.maskSecrets(reply) };
-    } catch {
-      // graceful fallback
+      clearTimeout(timer);
+      if (reply) return { provider: `${cfg.provider}:${cfg.model}`, ok: true, summary: this.security.maskSecrets(reply) };
+      throw new Error('Provider returned an empty response.');
+    } catch (err) {
+      clearTimeout(timer);
+      const reason = this.security.maskSecrets((err as Error).message || 'Request failed');
+      return {
+        provider: `${cfg.provider}:error`,
+        ok: false,
+        summary: `AI provider (${cfg.provider} / ${cfg.model}) returned an error: ${reason}\n\nFallback local repair brief (ready to copy into your coding assistant):\n\n${prompt}`,
+      };
     }
-
-    return {
-      provider: 'local-fallback',
-      summary: `AI provider (${cfg.provider}) was unreachable; returning local diagnostic brief instead:\n\n${prompt}`,
-    };
   }
 
   // ---- Safe Checksum-Verified Fix Proposal Manager ----
