@@ -443,6 +443,36 @@ const MIGRATIONS: Array<{ version: number; description: string; up: () => void }
       addColumnIfMissing('preview_sessions', 'manifest_json', "TEXT NOT NULL DEFAULT '{}'");
     },
   },
+  {
+    version: 5,
+    description: 'Browser test reports and AI Quality Agent run history',
+    up: () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS browser_test_reports (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          preview_session_id TEXT,
+          target_url TEXT NOT NULL,
+          status TEXT NOT NULL,
+          started_at TEXT NOT NULL,
+          ended_at TEXT NOT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          report_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS quality_agent_runs (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          status TEXT NOT NULL,
+          started_at TEXT NOT NULL,
+          ended_at TEXT NOT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          summary TEXT NOT NULL,
+          run_json TEXT NOT NULL
+        );
+      `);
+    },
+  },
 ];
 
 function runMigrations(): { integrity: string; migratedVersions: number[]; backupPath: string | null } {

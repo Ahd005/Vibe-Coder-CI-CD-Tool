@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Camera,
   Copy,
   Database,
   ExternalLink,
@@ -11,7 +12,7 @@ import {
   ShieldCheck,
   Square,
 } from 'lucide-react';
-import { apiRequest } from '../api';
+import { apiRequest, screenshotUrl } from '../api';
 import { statusPill } from './DashboardPage';
 
 export function LivePreviewPage({
@@ -27,6 +28,7 @@ export function LivePreviewPage({
 }) {
   const [readiness, setReadiness] = useState<any>(null);
   const [inspector, setInspector] = useState<any>(null);
+  const [browserReports, setBrowserReports] = useState<any[]>([]);
   const [inspectorSearch, setInspectorSearch] = useState('');
   const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -34,14 +36,30 @@ export function LivePreviewPage({
   const loadReadinessAndInspector = async (pid: string, q = inspectorSearch) => {
     try {
       const qs = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
-      const [rRes, iRes] = await Promise.all([
+      const [rRes, iRes, bRes] = await Promise.all([
         apiRequest(`/api/projects/${pid}/preview/readiness`),
         apiRequest(`/api/projects/${pid}/preview/inspector${qs}`),
+        apiRequest(`/api/projects/${pid}/browser-tests/reports`),
       ]);
       setReadiness(rRes.readiness);
       setInspector(iRes.inspector);
+      setBrowserReports(bRes.reports ?? []);
     } catch {
       // ignore if project changed
+    }
+  };
+
+  const runBrowserTests = async () => {
+    if (!activeProject) return;
+    setBusy(true);
+    try {
+      const res = await apiRequest(`/api/projects/${activeProject.id}/browser-tests/run`, { method: 'POST', body: '{}' });
+      await loadReadinessAndInspector(activeProject.id);
+      onNotify(`Playwright Browser Test (${res.report.status.toUpperCase()}): ${res.report.summary}`, res.report.status === 'passed' ? 'ok' : 'err');
+    } catch (err: any) {
+      onNotify(err.message, 'err');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -137,6 +155,9 @@ export function LivePreviewPage({
           </button>
           {preview?.running && (
             <>
+              <button className="btn btn-primary" disabled={busy} onClick={runBrowserTests}>
+                <Camera size={14} /> Run Browser Tests &amp; Screenshots
+              </button>
               <button className="btn" disabled={busy} onClick={refreshAll}>
                 <RefreshCw size={14} /> Refresh Health &amp; Inspector
               </button>
@@ -316,6 +337,42 @@ export function LivePreviewPage({
                 .join('\n') || 'No sandbox payment, email, SMS, shipment, or webhook events captured yet.'}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Latest Playwright Browser Test Report & Screenshots */}
+      {browserReports[0] && (
+        <div className="card">
+          <div className="row">
+            <h2><Camera size={16} /> Playwright Visual Browser Testing ({browserReports[0].browserEngine})</h2>
+            {statusPill(browserReports[0].status)}
+            <span className="muted">{browserReports[0].summary}</span>
+          </div>
+          <div className="row" style={{ fontSize: 12 }}>
+            <span className="pill pill-neutral">Pages: {browserReports[0].pagesVisited.length}</span>
+            <span className={`pill ${browserReports[0].consoleErrors.length ? 'pill-err' : 'pill-ok'}`}>Console Errors: {browserReports[0].consoleErrors.length}</span>
+            <span className={`pill ${browserReports[0].failedNetworkRequests.length ? 'pill-err' : 'pill-ok'}`}>Failed Requests: {browserReports[0].failedNetworkRequests.length}</span>
+            <span className={`pill ${browserReports[0].brokenImages.length ? 'pill-err' : 'pill-ok'}`}>Broken Images: {browserReports[0].brokenImages.length}</span>
+          </div>
+          {browserReports[0].screenshots?.length > 0 && (
+            <div className="grid-4">
+              {browserReports[0].screenshots.map((shot: any) => (
+                <div key={shot.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 8, background: '#070b15' }}>
+                  <img
+                    src={screenshotUrl(activeProject.id, browserReports[0].id, shot.fileName)}
+                    alt={`${shot.label} (${shot.viewport})`}
+                    style={{ width: '100%', height: 120, objectFit: 'cover', borderRadius: 6 }}
+                  />
+                  <div className="row" style={{ marginTop: 6, fontSize: 11 }}>
+                    <strong>{shot.label}</strong>
+                    <span className="pill pill-neutral">{shot.viewport}</span>
+                    {shot.visualChangedFromPrevious === true && <span className="pill pill-warn">Visual Diff</span>}
+                    {shot.visualChangedFromPrevious === false && <span className="pill pill-ok">No Visual Change</span>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

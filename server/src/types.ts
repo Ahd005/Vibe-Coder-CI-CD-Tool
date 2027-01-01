@@ -504,6 +504,82 @@ export interface ScopedPermissionRecord {
   createdAt: string;
 }
 
+export interface BrowserScreenshotRecord {
+  id: string;
+  label: string;
+  viewport: 'desktop' | 'mobile';
+  url: string;
+  fileName: string;
+  filePath: string;
+  byteSize: number;
+  sha256: string;
+  visualChangedFromPrevious: boolean | null;
+  previousScreenshotSha256: string | null;
+  capturedAt: string;
+}
+
+export interface BrowserFlowStepResult {
+  name: string;
+  status: 'passed' | 'failed' | 'skipped';
+  detail: string;
+  durationMs: number;
+}
+
+export interface BrowserTestReport {
+  id: string;
+  projectId: string;
+  previewSessionId: string | null;
+  targetUrl: string;
+  browserEngine: string;
+  status: 'passed' | 'failed' | 'unavailable';
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  pagesVisited: string[];
+  consoleErrors: Array<{ type: string; text: string; url: string }>;
+  pageExceptions: string[];
+  failedNetworkRequests: Array<{ url: string; method: string; status: number | null; failureText: string }>;
+  brokenImages: Array<{ src: string; alt: string; pageUrl: string }>;
+  responsiveChecks: Array<{ viewport: 'desktop' | 'mobile'; width: number; height: number; horizontalOverflow: boolean; ok: boolean }>;
+  interactiveSteps: BrowserFlowStepResult[];
+  screenshots: BrowserScreenshotRecord[];
+  summary: string;
+  untestedCapabilities: string[];
+}
+
+export interface ProjectHealthReadinessReport {
+  projectId: string;
+  projectName: string;
+  generatedAt: string;
+  overallStatus: 'ready' | 'partial' | 'needs_attention';
+  plainLanguageSummary: string;
+  items: Array<{
+    component: string;
+    status: 'Ready' | 'Connected' | 'Unavailable' | 'Not Installed' | 'Not Configured' | 'Warning';
+    detail: string;
+  }>;
+  beginnerRecommendations: string[];
+}
+
+export interface QualityAgentRun {
+  id: string;
+  projectId: string;
+  status: 'passed' | 'issues_found' | 'failed';
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  healthReadiness: ProjectHealthReadinessReport;
+  pipelineRunId: string | null;
+  pipelineStatus: string;
+  previewUrl: string | null;
+  previewRunning: boolean;
+  browserReport: BrowserTestReport | null;
+  issuesDetectedCount: number;
+  plainLanguageSummary: string;
+  untestedWorkflows: string[];
+  nextRecommendedAction: string;
+}
+
 export interface AuditLogEntry {
   id: string;
   timestamp: string;

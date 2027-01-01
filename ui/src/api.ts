@@ -55,3 +55,7 @@ export async function apiRequest<T = any>(path: string, init?: RequestInit): Pro
 export function downloadReportUrl(projectId: string, format: 'html' | 'json' | 'markdown'): string {
   return `/api/projects/${encodeURIComponent(projectId)}/report/${format}?token=${encodeURIComponent(authToken)}`;
 }
+
+export function screenshotUrl(projectId: string, reportId: string, fileName: string): string {
+  return `/api/projects/${encodeURIComponent(projectId)}/browser-tests/${encodeURIComponent(reportId)}/screenshots/${encodeURIComponent(fileName)}?token=${encodeURIComponent(authToken)}`;
+}

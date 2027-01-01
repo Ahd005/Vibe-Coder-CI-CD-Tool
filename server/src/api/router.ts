@@ -313,6 +313,56 @@ export async function startLocalApiServer(options: {
             );
             return sendJson(res, 200, { run }, mask);
           }
+          if (sub === 'quality/readiness' && method === 'GET') {
+            const readiness = await engine.qualityAgent.getProjectHealthReadiness(projectId);
+            return sendJson(res, 200, { readiness }, mask);
+          }
+          if (sub === 'quality/runs' && method === 'GET') {
+            const runs = await engine.qualityAgent.listRuns(projectId);
+            return sendJson(res, 200, { runs }, mask);
+          }
+          if (sub === 'quality/test-my-app' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const run = await engine.concurrency.withProjectLock(projectId, 'pipeline', () =>
+              engine.qualityAgent.runTestMyApplication({
+                projectId,
+                approveInstall: Boolean(body.approveInstall),
+              })
+            );
+            return sendJson(res, 200, { run }, mask);
+          }
+          if (sub === 'browser-tests/reports' && method === 'GET') {
+            const reports = await engine.browserAgent.listReports(projectId);
+            return sendJson(res, 200, { reports }, mask);
+          }
+          if (sub === 'browser-tests/run' && method === 'POST') {
+            const pv = await engine.previews.inspectPreview(projectId);
+            if (!pv.running || !pv.previewUrl) {
+              return sendJson(res, 400, { error: 'Start Safe Preview first before running browser tests.' });
+            }
+            const report = await engine.browserAgent.runBrowserTests({
+              projectId,
+              previewSessionId: pv.sessionId ?? null,
+              targetUrl: pv.previewUrl,
+            });
+            return sendJson(res, 200, { report }, mask);
+          }
+          const shotMatch = sub.match(/^browser-tests\/([^/]+)\/screenshots\/([^/]+)$/);
+          if (shotMatch && method === 'GET') {
+            const filePath = engine.browserAgent.getScreenshotFilePath(
+              projectId,
+              decodeURIComponent(shotMatch[1]),
+              decodeURIComponent(shotMatch[2])
+            );
+            if (!filePath) return sendJson(res, 404, { error: 'Screenshot not found' });
+            res.writeHead(200, {
+              'Content-Type': 'image/png',
+              'X-Content-Type-Options': 'nosniff',
+              'Cache-Control': 'no-store',
+            });
+            fs.createReadStream(filePath).pipe(res);
+            return;
+          }
           if (sub === 'preview/readiness' && method === 'GET') {
             const readiness = await engine.previews.getReadiness(projectId);
             return sendJson(res, 200, { readiness }, mask);

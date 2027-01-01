@@ -15,6 +15,9 @@ import { DeploymentGateway } from './deploymentGateway.js';
 import { DeploymentEngine, computeDirectoryChecksum } from './deploymentEngine.js';
 import { RollbackManager } from './rollbackManager.js';
 import { ReportGenerator } from './reportGenerator.js';
+import { BrowserTestingAgent } from './browserTestingAgent.js';
+import { DockerSandboxAdapter } from './dockerSandboxAdapter.js';
+import { QualityAgent } from './qualityAgent.js';
 import type { AuditLogEntry } from '../types.js';
 
 /**
@@ -38,6 +41,9 @@ export class VibeCiEngine {
   public readonly deployments: DeploymentEngine;
   public readonly rollbacks: RollbackManager;
   public readonly reports: ReportGenerator;
+  public readonly browserAgent: BrowserTestingAgent;
+  public readonly dockerSandbox: DockerSandboxAdapter;
+  public readonly qualityAgent: QualityAgent;
 
   public startupRecoverySummary: string[] = [];
   public dbIntegrity = 'unknown';
@@ -96,6 +102,17 @@ export class VibeCiEngine {
       this.deployments
     );
     this.reports = new ReportGenerator(this.security);
+    this.browserAgent = new BrowserTestingAgent(this.repo, this.security, this.diagnostics);
+    this.dockerSandbox = new DockerSandboxAdapter();
+    this.qualityAgent = new QualityAgent(
+      this.repo,
+      this.projects,
+      this.pipelines,
+      this.previews,
+      this.diagnostics,
+      this.browserAgent,
+      this.dockerSandbox
+    );
   }
 
   public static async create(dataDir?: string): Promise<VibeCiEngine> {
@@ -248,6 +265,9 @@ export class VibeCiEngine {
       runtimeInfo: {
         nodeVersion: process.version,
         sandboxAvailable: this.processManager.sandboxAvailable,
+        dockerCapabilities: this.dockerSandbox.probeCapabilities(),
+        browserTestingAvailable: this.browserAgent.isAvailable(),
+        browserEngineName: this.browserAgent.detectedBrowser.name,
         credentialBackend: this.credentials.backendType,
         credentialSecurityNote: this.credentials.securityNote,
         dbIntegrity: this.dbIntegrity,

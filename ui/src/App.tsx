@@ -47,6 +47,8 @@ export default function App() {
     recoveryNotices: [],
   });
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [healthReadiness, setHealthReadiness] = useState<any>(null);
+  const [latestQualityRun, setLatestQualityRun] = useState<any>(null);
   const [liveLog, setLiveLog] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ msg: string; kind: 'ok' | 'err' } | null>(null);
@@ -77,13 +79,15 @@ export default function App() {
 
   const refreshProjectData = async (pid: string) => {
     if (!pid) return;
-    const [runsRes, prevRes, issRes, fixRes, depRes, revRes] = await Promise.all([
+    const [runsRes, prevRes, issRes, fixRes, depRes, revRes, healthRes, qaRes] = await Promise.all([
       apiRequest(`/api/projects/${pid}/pipeline/runs`),
       apiRequest(`/api/projects/${pid}/preview/health`),
       apiRequest(`/api/projects/${pid}/issues`),
       apiRequest(`/api/projects/${pid}/fixes`),
       apiRequest(`/api/projects/${pid}/deployments`),
       apiRequest(`/api/projects/${pid}/deployment/review`),
+      apiRequest(`/api/projects/${pid}/quality/readiness`),
+      apiRequest(`/api/projects/${pid}/quality/runs`),
     ]);
     setRuns(runsRes.runs);
     setPreview(prevRes.preview);
@@ -92,6 +96,8 @@ export default function App() {
     setFixes(fixRes.fixes);
     setDeployMemory(depRes);
     setReview(revRes.review);
+    setHealthReadiness(healthRes.readiness);
+    setLatestQualityRun(qaRes.runs?.[0] ?? null);
   };
 
   useEffect(() => {
@@ -123,6 +129,26 @@ export default function App() {
   useEffect(() => {
     if (activeProjectId) void refreshProjectData(activeProjectId);
   }, [activeProjectId]);
+
+  const runTestMyApp = async () => {
+    if (!activeProjectId) return;
+    setBusy(true);
+    setLiveLog('');
+    try {
+      const res = await apiRequest(`/api/projects/${activeProjectId}/quality/test-my-app`, {
+        method: 'POST',
+        body: JSON.stringify({ approveInstall: false }),
+      });
+      setLatestQualityRun(res.run);
+      await refreshGlobal();
+      await refreshProjectData(activeProjectId);
+      notify(res.run.plainLanguageSummary, res.run.status === 'passed' ? 'ok' : 'err');
+    } catch (err: any) {
+      notify(err.message, 'err');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const runPipeline = async (approveInstall = false) => {
     if (!activeProjectId) return;
@@ -221,8 +247,11 @@ export default function App() {
           <DashboardPage
             summary={summary}
             activeProject={activeProject}
+            healthReadiness={healthReadiness}
+            latestQualityRun={latestQualityRun}
             onNavigate={setTab}
             onRunPipeline={() => void runPipeline(false)}
+            onTestMyApp={() => void runTestMyApp()}
             busy={busy}
           />
         )}

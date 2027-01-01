@@ -58,7 +58,27 @@ const TOOL_DEFINITIONS = [
     description: '[Read-Only] Retrieve changed files, dependencies, migrations, and optional release comparison.',
     inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
   },
+  {
+    name: 'get_project_health_readiness',
+    description: '[Read-Only] Get beginner-friendly Project Health & Readiness summary (frontend, backend, DB, browser automation, Docker sandbox).',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  {
+    name: 'get_browser_test_reports',
+    description: '[Read-Only] Retrieve Playwright visual browser test reports, screenshots metadata, console errors, failed requests, and broken images.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
   // ACTION TOOLS (strictly permission-checked; never auto-deploy or auto-mutate project files)
+  {
+    name: 'run_browser_tests',
+    description: '[Action] Run Playwright visual browser testing against the project Safe Preview URL (captures screenshots, console/network errors, broken images, interactive flows).',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  {
+    name: 'run_quality_agent',
+    description: '[Action] Run the one-click Test My Application AI Quality Agent (Analyse -> Build -> Test -> Safe Preview -> Playwright Browser Tests). Never mutates files or auto-deploys.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
   {
     name: 'request_build',
     description: '[Action] Run the detected build/typecheck stages for a project.',
@@ -147,6 +167,28 @@ export async function handleMcpToolCall(
     case 'get_deployment_diff':
     case 'get_deployment_preview':
       return await engine.deployments.buildDeploymentReview(requireString(args, 'projectId'));
+    case 'get_project_health_readiness':
+      return await engine.qualityAgent.getProjectHealthReadiness(requireString(args, 'projectId'));
+    case 'get_browser_test_reports':
+      return await engine.browserAgent.listReports(requireString(args, 'projectId'), 5);
+    case 'run_browser_tests': {
+      const projectId = requireString(args, 'projectId');
+      const pv = await engine.previews.inspectPreview(projectId);
+      if (!pv.running || !pv.previewUrl) {
+        throw new Error('Safe Preview is not running. Start Safe Preview or call run_quality_agent first.');
+      }
+      return await engine.browserAgent.runBrowserTests({
+        projectId,
+        previewSessionId: pv.sessionId ?? null,
+        targetUrl: pv.previewUrl,
+      });
+    }
+    case 'run_quality_agent': {
+      const projectId = requireString(args, 'projectId');
+      return await engine.concurrency.withProjectLock(projectId, 'pipeline', () =>
+        engine.qualityAgent.runTestMyApplication({ projectId })
+      );
+    }
     case 'request_build':
     case 'run_build': {
       const projectId = requireString(args, 'projectId');

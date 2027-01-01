@@ -2,13 +2,17 @@ import React from 'react';
 import {
   Activity,
   AlertTriangle,
+  Camera,
   CheckCircle2,
+  ExternalLink,
   FolderGit2,
   Play,
   Rocket,
   RotateCcw,
   ShieldAlert,
+  Sparkles,
 } from 'lucide-react';
+import { screenshotUrl } from '../api';
 
 export function statusPill(status?: string | null) {
   if (!status) return <span className="pill pill-neutral">None</span>;
@@ -28,14 +32,20 @@ export function statusPill(status?: string | null) {
 export function DashboardPage({
   summary,
   activeProject,
+  healthReadiness,
+  latestQualityRun,
   onNavigate,
   onRunPipeline,
+  onTestMyApp,
   busy,
 }: {
   summary: any;
   activeProject: any;
+  healthReadiness: any;
+  latestQualityRun: any;
   onNavigate: (tab: string) => void;
   onRunPipeline: () => void;
+  onTestMyApp: () => void;
   busy: boolean;
 }) {
   const runtime = summary?.runtimeInfo;
@@ -44,17 +54,105 @@ export function DashboardPage({
       <div className="page-header">
         <div>
           <h1>Developer DevOps Dashboard</h1>
-          <p>Local-first AI CI/CD engine on 127.0.0.1 · Worker-isolated SQLite · Host/CSRF protected.</p>
+          <p>Local-first AI CI/CD engine on 127.0.0.1 · Worker-isolated SQLite · Playwright Visual Testing.</p>
         </div>
         <div className="row">
           <button className="btn" onClick={() => onNavigate('projects')}>
             <FolderGit2 size={15} /> Connect Project
           </button>
-          <button className="btn btn-primary" disabled={!activeProject || busy} onClick={onRunPipeline}>
-            <Play size={15} /> {busy ? 'Running...' : 'Run Pipeline'}
+          <button className="btn" disabled={!activeProject || busy} onClick={onRunPipeline}>
+            <Play size={15} /> Run Pipeline Only
+          </button>
+          <button className="btn btn-primary" disabled={!activeProject || busy} onClick={onTestMyApp}>
+            <Sparkles size={15} /> {busy ? 'Testing App...' : 'Test My Application'}
           </button>
         </div>
       </div>
+
+      {/* Prominent One-Click AI Application Quality Agent Card */}
+      <div className="card" style={{ borderColor: 'rgba(99, 102, 241, 0.5)', background: 'linear-gradient(135deg, #0f1629, #151d3b)' }}>
+        <div className="row">
+          <div>
+            <h2><Sparkles size={17} color="#22d3ee" /> VibeCI AI Application Quality Agent — One-Click Workflow</h2>
+            <p className="muted" style={{ margin: '4px 0 0' }}>
+              Connect your project and press one button: <strong>Analyse → Build → Test → Safe Preview → Real Playwright Browser Tests &amp; Screenshots → Diagnose</strong>. Deployment always stays a separate explicit approval.
+            </p>
+          </div>
+          <span className="spacer" />
+          <button className="btn btn-primary" style={{ padding: '11px 18px', fontWeight: 700 }} disabled={!activeProject || busy} onClick={onTestMyApp}>
+            <Sparkles size={16} /> {busy ? 'Running Quality Agent...' : 'TEST MY APPLICATION'}
+          </button>
+        </div>
+
+        {latestQualityRun && (
+          <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="row">
+              {statusPill(latestQualityRun.status)}
+              <strong>{latestQualityRun.plainLanguageSummary}</strong>
+              <span className="spacer" />
+              {latestQualityRun.previewUrl && (
+                <a className="btn" href={latestQualityRun.previewUrl} target="_blank" rel="noreferrer">
+                  <ExternalLink size={14} /> Open Preview
+                </a>
+              )}
+            </div>
+            <div className="muted" style={{ fontSize: 12 }}>
+              <strong>Next recommended action:</strong> {latestQualityRun.nextRecommendedAction}
+            </div>
+            {latestQualityRun.untestedWorkflows?.length > 0 && (
+              <div className="banner banner-warn" style={{ fontSize: 12 }}>
+                <strong>Could not test on this host:</strong> {latestQualityRun.untestedWorkflows.join(' · ')}
+              </div>
+            )}
+            {latestQualityRun.browserReport?.screenshots?.length > 0 && activeProject && (
+              <div>
+                <div className="row muted" style={{ fontSize: 12, marginBottom: 6 }}>
+                  <Camera size={14} /> Captured Browser Screenshots ({latestQualityRun.browserReport.browserEngine}):
+                </div>
+                <div className="grid-4">
+                  {latestQualityRun.browserReport.screenshots.map((shot: any) => (
+                    <div key={shot.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 8, background: '#070b15' }}>
+                      <img
+                        src={screenshotUrl(activeProject.id, latestQualityRun.browserReport.id, shot.fileName)}
+                        alt={`${shot.label} (${shot.viewport})`}
+                        style={{ width: '100%', height: 110, objectFit: 'cover', borderRadius: 6, border: '1px solid var(--border)' }}
+                      />
+                      <div className="row" style={{ marginTop: 6, fontSize: 11 }}>
+                        <strong>{shot.label}</strong>
+                        <span className="pill pill-neutral">{shot.viewport}</span>
+                        {shot.visualChangedFromPrevious === true && <span className="pill pill-warn">Changed</span>}
+                        {shot.visualChangedFromPrevious === false && <span className="pill pill-ok">Unchanged</span>}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Beginner-Friendly Project Health & Readiness */}
+      {healthReadiness && (
+        <div className="card">
+          <div className="row">
+            <h2>Project Health &amp; Readiness — {healthReadiness.projectName}</h2>
+            {statusPill(healthReadiness.overallStatus)}
+          </div>
+          <p style={{ margin: 0 }}>{healthReadiness.plainLanguageSummary}</p>
+          <div className="grid-4">
+            {healthReadiness.items?.map((item: any) => (
+              <div key={item.component} style={{ background: 'var(--surface-2)', border: '1px solid var(--border)', borderRadius: 8, padding: 10 }}>
+                <div className="row" style={{ justifyContent: 'space-between' }}>
+                  <strong style={{ fontSize: 13 }}>{item.component}</strong>
+                  {statusPill(item.status)}
+                </div>
+                <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{item.detail}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {runtime && !runtime.sandboxAvailable && (
         <div className="banner banner-warn">
