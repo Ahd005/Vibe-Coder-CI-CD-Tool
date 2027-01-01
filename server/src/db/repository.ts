@@ -1,15 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { ExecutionMode } from '../types.js';
 
 export function getDefaultDataDir(): string {
-  return process.env.VIBECI_DATA_DIR
-    ? path.resolve(process.env.VIBECI_DATA_DIR)
-    : path.join(os.homedir(), '.vibeci');
+  if (process.env.VIBECI_DATA_DIR) {
+    return path.resolve(process.env.VIBECI_DATA_DIR);
+  }
+  // Store all VibeCI data self-contained inside the project folder (<project-root>/.vibeci)
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(__dirname, '..', '..', '..', '.vibeci');
 }
 
 interface QueuedRequest {

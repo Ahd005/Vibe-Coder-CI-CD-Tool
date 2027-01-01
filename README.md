@@ -27,7 +27,7 @@ Add VibeCI's local stdio MCP server to Antigravity, Cursor, Claude Code, or Wind
   "mcpServers": {
     "vibeci": {
       "command": "node",
-      "args": ["C:/Users/sathi/.gemini/antigravity/scratch/vibeci/server/dist/mcp/mcpServer.js"]
+      "args": ["C:/Users/sathi/OneDrive/Desktop/Vibe-Coder-Friendly-CICD-Tool/server/dist/mcp/mcpServer.js"]
     }
   }
 }
@@ -44,7 +44,7 @@ Add VibeCI's local stdio MCP server to Antigravity, Cursor, Claude Code, or Wind
 - `request_deployment_approval` *(never deploys without explicit developer approval)*
 
 ## Security Boundaries
-- **Local-only:** HTTP API binds strictly to `127.0.0.1` with a locally generated auth token (`~/.vibeci/vault/api.token`).
+- **Local-only:** HTTP API binds strictly to `127.0.0.1` with a locally generated auth token (`.vibeci/vault/api.token` inside this project folder).
 - **Filesystem sandbox:** Canonical `realpath` validation prevents path traversal and symlink escapes.
 - **No auto-execution:** Opening or cloning a repository never executes repo scripts or Git hooks (`core.hooksPath=NUL`).
 - **Secret protection:** API keys are encrypted at rest (AES-256-GCM) and secrets are automatically redacted from logs, SSE streams, API responses, and exported HTML/JSON/Markdown reports.
