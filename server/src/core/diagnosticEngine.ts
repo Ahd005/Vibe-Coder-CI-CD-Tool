@@ -149,7 +149,8 @@ export class DiagnosticEngine {
 
   public async diagnoseFailedStage(projectId: string, runId: string, stage: PipelineStage): Promise<DiagnosticIssue[]> {
     if (stage.status !== 'failed') return [];
-    const logs = this.security.maskSecrets(stage.logs || '');
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '');
+    const logs = stripAnsi(this.security.maskSecrets(stage.logs || ''));
     const created: DiagnosticIssue[] = [];
 
     const tsRegex = /([^\s(]+\.(?:ts|tsx|js|jsx))\((\d+),\d+\):\s*error\s+(TS\d+):\s*(.+)/g;

@@ -61,7 +61,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown, maskFn?: (
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'SAMEORIGIN',
     'Referrer-Policy': 'no-referrer',
-    'Content-Security-Policy': "default-src 'self'; frame-src http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline'; connect-src 'self'",
+    'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob:; frame-src http://127.0.0.1:* http://localhost:* http://*.preview.localhost:*; style-src 'self' 'unsafe-inline'; connect-src 'self'",
     'Cache-Control': 'no-store',
   });
   res.end(payload);
@@ -631,7 +631,7 @@ export async function startLocalApiServer(options: {
           'X-Content-Type-Options': 'nosniff',
           'X-Frame-Options': 'SAMEORIGIN',
           'Referrer-Policy': 'no-referrer',
-          'Content-Security-Policy': "default-src 'self'; frame-src http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline'; connect-src 'self'",
+          'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob:; frame-src http://127.0.0.1:* http://localhost:* http://*.preview.localhost:*; style-src 'self' 'unsafe-inline'; connect-src 'self'",
         });
         fs.createReadStream(filePath).pipe(res);
         return;

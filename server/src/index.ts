@@ -4,7 +4,7 @@ import { VibeCiEngine } from './core/engine.js';
 import { startLocalApiServer } from './api/router.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const uiDistDir = path.resolve(__dirname, '..', '..', '..', 'ui', 'dist');
+const uiDistDir = path.resolve(__dirname, '..', '..', 'ui', 'dist');
 
 function assertNodeRuntimeCompatibility(): void {
   const major = Number(process.versions.node.split('.')[0]);

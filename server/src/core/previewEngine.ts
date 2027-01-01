@@ -247,6 +247,7 @@ export class PreviewEngine {
           HOST: '127.0.0.1',
           ...frontendServiceEnv,
           VITE_API_URL: backendPort ? `http://127.0.0.1:${backendPort}` : '',
+          VITE_API_BASE_URL: '/api',
           NEXT_PUBLIC_API_URL: backendPort ? `http://127.0.0.1:${backendPort}` : '',
           API_URL: backendPort ? `http://127.0.0.1:${backendPort}` : '',
         },
