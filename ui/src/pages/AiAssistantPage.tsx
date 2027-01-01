@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bot, Check, PlugZap, RotateCcw, Sparkles, X } from 'lucide-react';
+import { Bot, Check, PlugZap, RotateCcw, Terminal, X } from 'lucide-react';
 import { apiRequest } from '../api';
 import { statusPill } from './DashboardPage';
 
@@ -136,8 +136,8 @@ export function AiAssistantPage({
           <p>Shared-service MCP server for Antigravity, Cursor, Claude Code &amp; Windsurf. Optional local/cloud LLM providers.</p>
         </div>
         {activeProject && (
-          <button className="btn btn-primary" disabled={busy} onClick={runDiagnosis}>
-            <Sparkles size={15} /> Generate AI Diagnosis
+          <button type="button" className="btn btn-primary" disabled={busy} onClick={runDiagnosis}>
+            <Terminal size={15} /> Run AI diagnosis
           </button>
         )}
       </div>
@@ -169,10 +169,6 @@ export function AiAssistantPage({
             <input type="checkbox" checked={allowLogs} onChange={(e) => setAllowLogs(e.target.checked)} />
             Allow sending secret-masked error logs to AI provider
           </label>
-          <select className="field" value={storageMode} onChange={(e) => setStorageMode(e.target.value as any)}>
-            <option value="os_vault">OS Credential Store (Windows DPAPI / macOS Keychain / Linux Secret Service)</option>
-            <option value="session_only">Session-Only In-Memory (cleared on restart; never persisted)</option>
-          </select>
           <label className="row muted">
             <input type="checkbox" checked={allowCodeSnippets} onChange={(e) => setAllowCodeSnippets(e.target.checked)} />
             Allow sending minimal failing excerpts (never full repo)

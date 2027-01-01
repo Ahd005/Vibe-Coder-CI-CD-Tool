@@ -162,7 +162,7 @@ export default function App() {
       });
       await refreshGlobal();
       await refreshProjectData(activeProjectId);
-      notify(`Pipeline ${res.run.status.toUpperCase()}: ${res.run.summary}`, res.run.status === 'passed' ? 'ok' : 'err');
+      notify(`Pipeline ${res.run.status}: ${res.run.summary}`, res.run.status === 'passed' ? 'ok' : 'err');
     } catch (err: any) {
       notify(err.message, 'err');
     } finally {
@@ -179,33 +179,43 @@ export default function App() {
     }
   };
 
-  const navItems = [
-    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'projects', label: 'Projects & Analysis', icon: FolderGit2 },
-    { id: 'pipeline', label: 'Pipeline & Tests', icon: Activity },
-    { id: 'preview', label: 'Safe Preview & Data', icon: Globe },
-    { id: 'issues', label: 'Issues & Fix Prompts', icon: AlertTriangle, badge: summary?.openIssueCount || 0 },
-    { id: 'ai', label: 'AI Assistant & MCP', icon: Bot },
-    { id: 'deployments', label: 'Deploy Review', icon: Rocket },
-    { id: 'history', label: 'Releases & Rollback', icon: History },
-    { id: 'security', label: 'Security Center', icon: Shield },
+  const openIssuesCount = issues.filter((i) => i.status === 'open').length;
+
+  const primaryNav = [
+    { id: 'dashboard', label: 'Overview', icon: LayoutDashboard },
+    { id: 'projects', label: 'Projects', icon: FolderGit2 },
+    { id: 'pipeline', label: 'Build & tests', icon: Activity },
+    { id: 'preview', label: 'Live preview', icon: Globe },
+    { id: 'issues', label: 'Issues', icon: AlertTriangle, badge: openIssuesCount },
+  ];
+
+  const secondaryNav = [
+    { id: 'ai', label: 'AI & MCP', icon: Bot },
+    { id: 'deployments', label: 'Deploy review', icon: Rocket },
+    { id: 'history', label: 'Releases', icon: History },
+    { id: 'security', label: 'Security', icon: Shield },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
+      <aside className="sidebar" aria-label="Workspace navigation">
         <div className="brand">
-          <div className="brand-logo">V</div>
+          <div className="brand-mark" aria-hidden="true">V</div>
           <div>
             <div className="brand-title">VibeCI</div>
-            <div className="brand-sub">Local-First AI DevOps</div>
+            <div className="brand-sub">Local build &amp; preview</div>
           </div>
         </div>
 
         <div className="project-picker">
-          <label>Active Project</label>
-          <select value={activeProjectId} onChange={(e) => setActiveProjectId(e.target.value)}>
+          <div className="project-picker-header">
+            <label htmlFor="project-select">Project</label>
+            <button type="button" className="text-link-btn" onClick={() => setTab('projects')}>
+              Add project
+            </button>
+          </div>
+          <select id="project-select" value={activeProjectId} onChange={(e) => setActiveProjectId(e.target.value)}>
             {projects.length === 0 ? (
               <option value="">No project connected</option>
             ) : (
@@ -219,39 +229,70 @@ export default function App() {
         </div>
 
         <nav className="nav">
-          {navItems.map((item) => {
+          {primaryNav.map((item) => {
             const Icon = item.icon;
             return (
               <button
                 key={item.id}
+                type="button"
                 className={`nav-btn ${tab === item.id ? 'active' : ''}`}
+                aria-current={tab === item.id ? 'page' : undefined}
                 onClick={() => setTab(item.id)}
               >
-                <Icon size={16} />
+                <Icon size={16} strokeWidth={1.75} />
                 <span>{item.label}</span>
                 {item.badge ? <span className="nav-badge">{item.badge}</span> : null}
               </button>
             );
           })}
+
+          <div className="nav-group-gap" role="separator" />
+
+          {secondaryNav.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`nav-btn ${tab === item.id ? 'active' : ''}`}
+                aria-current={tab === item.id ? 'page' : undefined}
+                onClick={() => setTab(item.id)}
+              >
+                <Icon size={16} strokeWidth={1.75} />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
         </nav>
 
-        <div className="muted" style={{ fontSize: 11, padding: '0 6px' }}>
-          127.0.0.1 · Worker SQLite · Host/CSRF Protected
+        <div className="sidebar-footer">
+          <span className="status-dot status-dot-ok" aria-hidden="true" />
+          <span className="mono">127.0.0.1</span>
+          <span>SQLite {bootstrap?.runtimeInfo?.dbIntegrity ?? 'ok'}</span>
         </div>
       </aside>
 
       <main className="main">
-        {notice && <div className={`banner ${notice.kind === 'ok' ? 'banner-ok' : 'banner-err'}`}>{notice.msg}</div>}
+        {notice && (
+          <div className={`banner ${notice.kind === 'ok' ? 'banner-ok' : 'banner-err'}`} role="status">
+            {notice.msg}
+          </div>
+        )}
 
         {tab === 'dashboard' && (
           <DashboardPage
             summary={summary}
             activeProject={activeProject}
+            preview={preview}
+            issues={issues}
+            runs={runs}
+            deployMemory={deployMemory}
             healthReadiness={healthReadiness}
             latestQualityRun={latestQualityRun}
             onNavigate={setTab}
             onRunPipeline={() => void runPipeline(false)}
             onTestMyApp={() => void runTestMyApp()}
+            onNotify={notify}
             busy={busy}
           />
         )}
@@ -347,24 +388,24 @@ export default function App() {
           <>
             <div className="page-header">
               <div>
-                <h1>Settings &amp; Local Engine Diagnostics</h1>
-                <p>Zero mandatory cloud dependency. SQLite runs in an isolated worker thread with integrity verification.</p>
+                <h1>Engine settings</h1>
+                <p>Local server bindings, database health, credential vault, and MCP command.</p>
               </div>
-              <button className="btn btn-primary" onClick={backupDb}>
-                <Database size={14} /> Backup SQLite Now
+              <button type="button" className="btn btn-primary" onClick={backupDb}>
+                <Database size={14} /> Back up database
               </button>
             </div>
             <div className="card">
-              <h3>Runtime &amp; Security Configuration</h3>
+              <h2>Runtime details</h2>
               <table className="table">
                 <tbody>
-                  <tr><th>Engine Binding</th><td className="mono">127.0.0.1 (Loopback Only · Host &amp; CSRF Validated)</td></tr>
-                  <tr><th>Node.js Runtime</th><td className="mono">{bootstrap?.runtimeInfo?.nodeVersion}</td></tr>
-                  <tr><th>Credential Vault</th><td className="mono">{bootstrap?.runtimeInfo?.credentialBackend} (outside SQLite)</td></tr>
-                  <tr><th>Container Sandbox</th><td>{bootstrap?.runtimeInfo?.sandboxAvailable ? 'Available (Docker detected)' : 'Unavailable (Trusted Local Mode active)'}</td></tr>
-                  <tr><th>SQLite Integrity</th><td className="mono">{bootstrap?.runtimeInfo?.dbIntegrity} (WAL + Worker Thread)</td></tr>
-                  <tr><th>Data Directory</th><td className="mono">{bootstrap?.dataDir}</td></tr>
-                  <tr><th>MCP Server Command</th><td className="mono">{bootstrap?.mcpCommand}</td></tr>
+                  <tr><th>Listen address</th><td className="mono">127.0.0.1 (Host and CSRF validated)</td></tr>
+                  <tr><th>Node.js</th><td className="mono">{bootstrap?.runtimeInfo?.nodeVersion}</td></tr>
+                  <tr><th>Credential store</th><td className="mono">{bootstrap?.runtimeInfo?.credentialBackend}</td></tr>
+                  <tr><th>Container sandbox</th><td>{bootstrap?.runtimeInfo?.sandboxAvailable ? 'Docker detected' : 'Not installed (Trusted Local Mode)'}</td></tr>
+                  <tr><th>Database integrity</th><td className="mono">{bootstrap?.runtimeInfo?.dbIntegrity} (worker thread, WAL)</td></tr>
+                  <tr><th>Data folder</th><td className="mono">{bootstrap?.dataDir}</td></tr>
+                  <tr><th>MCP command</th><td className="mono">{bootstrap?.mcpCommand}</td></tr>
                 </tbody>
               </table>
             </div>

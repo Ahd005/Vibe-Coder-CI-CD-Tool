@@ -100,7 +100,7 @@ export function PipelinePage({
               )}
               {st.logs && (
                 <details style={{ marginTop: 8 }} open={st.status === 'failed'}>
-                  <summary style={{ cursor: 'pointer', color: '#94a3b8' }}>View Stage Logs</summary>
+                  <summary className="details-summary">View stage logs</summary>
                   <div className="log-box" style={{ marginTop: 6 }}>{st.logs}</div>
                 </details>
               )}

@@ -147,16 +147,17 @@ export function LivePreviewPage({
         </div>
         <div className="row">
           <button
-            className="btn btn-primary"
+            type="button"
+            className={preview?.running ? 'btn' : 'btn btn-primary'}
             disabled={busy || (readiness && !readiness.readyToLaunch)}
             onClick={start}
           >
-            <Play size={15} /> {preview?.running ? 'Restart Preview' : 'Start Safe Preview'}
+            <Play size={15} /> {preview?.running ? 'Restart preview' : 'Start safe preview'}
           </button>
           {preview?.running && (
             <>
-              <button className="btn btn-primary" disabled={busy} onClick={runBrowserTests}>
-                <Camera size={14} /> Run Browser Tests &amp; Screenshots
+              <button type="button" className="btn btn-primary" disabled={busy} onClick={runBrowserTests}>
+                <Camera size={14} /> Run browser tests
               </button>
               <button className="btn" disabled={busy} onClick={refreshAll}>
                 <RefreshCw size={14} /> Refresh Health &amp; Inspector
@@ -186,23 +187,24 @@ export function LivePreviewPage({
 
       {/* Prominent Local Application URL Bar */}
       {preview?.running && liveUrl && (
-        <div className="card" style={{ borderColor: 'rgba(34, 211, 238, 0.45)', background: 'linear-gradient(135deg, #0f172a, #111c36)' }}>
-          <div className="row">
-            <div>
-              <div className="muted" style={{ fontSize: 11, letterSpacing: '0.06em' }}>YOUR LOCAL APPLICATION URL ({preview.lifecycleState})</div>
-              <div style={{ fontSize: 20, fontWeight: 700, color: '#67e8f9', marginTop: 2 }} className="mono">
-                {liveUrl}
-              </div>
-              <div className="muted mono" style={{ fontSize: 11, marginTop: 4 }}>
-                Session: {preview.sessionId?.slice(0, 8)} · Health: {preview.healthEndpoint} · Sandbox: {preview.sandboxUrl}
-              </div>
+        <div className="url-bar">
+          <div>
+            <div className="muted" style={{ fontSize: 12.5 }}>
+              Local preview URL ({preview.lifecycleState})
             </div>
-            <span className="spacer" />
-            <button className="btn" onClick={copyUrl}>
+            <div className="mono url-bar-link" style={{ marginTop: 2 }}>
+              {liveUrl}
+            </div>
+            <div className="muted mono" style={{ fontSize: 12, marginTop: 4 }}>
+              Session {preview.sessionId?.slice(0, 8)} · Health {preview.healthEndpoint} · Sandbox {preview.sandboxUrl}
+            </div>
+          </div>
+          <div className="row">
+            <button type="button" className="btn" onClick={copyUrl}>
               <Copy size={14} /> Copy URL
             </button>
             <a className="btn btn-primary" href={liveUrl} target="_blank" rel="noreferrer">
-              <ExternalLink size={14} /> Open Application
+              <ExternalLink size={14} /> Open application
             </a>
           </div>
         </div>
@@ -223,10 +225,12 @@ export function LivePreviewPage({
           )}
           <div className="grid-2">
             {readiness.safetyChecks?.map((c: any, idx: number) => (
-              <div key={idx} className="row" style={{ borderBottom: '1px solid var(--border)', paddingBottom: 6 }}>
-                {statusPill(c.status === 'pass' ? 'passed' : c.status === 'warn' ? 'warning' : 'blocked')}
-                <strong>{c.check}:</strong>
-                <span className="muted" style={{ flex: 1 }}>{c.detail}</span>
+              <div key={idx} className="card-subtle">
+                <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+                  <strong style={{ fontSize: 13.5 }}>{c.check}</strong>
+                  {statusPill(c.status === 'pass' ? 'passed' : c.status === 'warn' ? 'warning' : 'blocked')}
+                </div>
+                <div className="muted" style={{ fontSize: 12.5 }}>{c.detail}</div>
               </div>
             ))}
           </div>
@@ -287,7 +291,7 @@ export function LivePreviewPage({
               <>
                 <div className="grid-4">
                   {inspector.tables.map((t: any) => (
-                    <div key={t.name} style={{ background: 'var(--surface-2)', padding: 10, borderRadius: 8, border: '1px solid var(--border)' }}>
+                    <div key={t.name} className="card-subtle">
                       <div className="metric-value" style={{ fontSize: 20 }}>{t.rowCount}</div>
                       <div className="mono muted">{t.name}</div>
                     </div>
@@ -295,7 +299,7 @@ export function LivePreviewPage({
                 </div>
                 {inspector.tables.map((t: any) => (
                   <details key={`rows-${t.name}`}>
-                    <summary style={{ cursor: 'pointer', color: '#94a3b8' }}>
+                    <summary className="details-summary">
                       Inspect rows in <code className="mono">{t.name}</code> ({t.rowCount})
                     </summary>
                     <div className="log-box" style={{ marginTop: 6 }}>
@@ -355,22 +359,21 @@ export function LivePreviewPage({
             <span className={`pill ${browserReports[0].brokenImages.length ? 'pill-err' : 'pill-ok'}`}>Broken Images: {browserReports[0].brokenImages.length}</span>
           </div>
           {browserReports[0].screenshots?.length > 0 && (
-            <div className="grid-4">
-              {browserReports[0].screenshots.map((shot: any) => (
-                <div key={shot.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 8, background: '#070b15' }}>
-                  <img
-                    src={screenshotUrl(activeProject.id, browserReports[0].id, shot.fileName)}
-                    alt={`${shot.label} (${shot.viewport})`}
-                    style={{ width: '100%', height: 120, objectFit: 'cover', borderRadius: 6 }}
-                  />
-                  <div className="row" style={{ marginTop: 6, fontSize: 11 }}>
-                    <strong>{shot.label}</strong>
-                    <span className="pill pill-neutral">{shot.viewport}</span>
-                    {shot.visualChangedFromPrevious === true && <span className="pill pill-warn">Visual Diff</span>}
-                    {shot.visualChangedFromPrevious === false && <span className="pill pill-ok">No Visual Change</span>}
-                  </div>
-                </div>
-              ))}
+            <div className="screenshot-grid">
+              {browserReports[0].screenshots.map((shot: any) => {
+                const url = screenshotUrl(activeProject.id, browserReports[0].id, shot.fileName);
+                return (
+                  <a key={shot.id} className="screenshot-card" href={url} target="_blank" rel="noreferrer">
+                    <img src={url} alt={`${shot.label} (${shot.viewport})`} />
+                    <div className="row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
+                      <strong>{shot.label}</strong>
+                      <span className="muted">{shot.viewport}</span>
+                    </div>
+                    {shot.visualChangedFromPrevious === true && statusPill('visual diff')}
+                    {shot.visualChangedFromPrevious === false && statusPill('unchanged')}
+                  </a>
+                );
+              })}
             </div>
           )}
         </div>

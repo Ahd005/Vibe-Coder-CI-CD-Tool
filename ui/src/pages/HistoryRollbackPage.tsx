@@ -98,12 +98,12 @@ export function HistoryRollbackPage({
 
       <div className="grid-4">
         <div className="card">
-          <span className="muted" style={{ fontSize: 11 }}>CURRENT ATTEMPT</span>
+          <span className="muted" style={{ fontSize: 12.5 }}>Current attempt</span>
           {memory.currentAttempt ? (
             <>
               <strong style={{ fontSize: 16 }}>{memory.currentAttempt.version}</strong>
               <div>{statusPill(memory.currentAttempt.status)}</div>
-              <span className="muted" style={{ fontSize: 12 }}>{memory.currentAttempt.errorMessage || 'Recorded in attempts log'}</span>
+              <span className="muted" style={{ fontSize: 12.5 }}>{memory.currentAttempt.errorMessage || 'Recorded in attempts log'}</span>
             </>
           ) : (
             <span className="muted">None</span>
@@ -111,13 +111,13 @@ export function HistoryRollbackPage({
         </div>
 
         <div className="card">
-          <span className="muted" style={{ fontSize: 11 }}>ACTIVE RELEASE (LIVE)</span>
+          <span className="muted" style={{ fontSize: 12.5 }}>Active release</span>
           {memory.activeRelease ? (
             <>
               <strong style={{ fontSize: 16 }}>{memory.activeRelease.version}</strong>
               <div>{statusPill(memory.activeRelease.healthStatus)}</div>
               {memory.activeRelease.deployUrl && (
-                <a className="mono" style={{ color: '#67e8f9' }} href={memory.activeRelease.deployUrl} target="_blank" rel="noreferrer">
+                <a className="mono" href={memory.activeRelease.deployUrl} target="_blank" rel="noreferrer">
                   <ExternalLink size={12} /> {memory.activeRelease.deployUrl}
                 </a>
               )}
@@ -128,7 +128,7 @@ export function HistoryRollbackPage({
         </div>
 
         <div className="card">
-          <span className="muted" style={{ fontSize: 11 }}>LAST SUCCESSFUL</span>
+          <span className="muted" style={{ fontSize: 12.5 }}>Last successful</span>
           {memory.lastSuccessfulRelease ? (
             <>
               <strong style={{ fontSize: 16 }}>{memory.lastSuccessfulRelease.version}</strong>
@@ -141,7 +141,7 @@ export function HistoryRollbackPage({
         </div>
 
         <div className="card">
-          <span className="muted" style={{ fontSize: 11 }}>PREVIOUS SUCCESSFUL (ROLLBACK)</span>
+          <span className="muted" style={{ fontSize: 12.5 }}>Previous successful (rollback)</span>
           {memory.previousSuccessfulRelease ? (
             <>
               <strong style={{ fontSize: 16 }}>{memory.previousSuccessfulRelease.version}</strong>

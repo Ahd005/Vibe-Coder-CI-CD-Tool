@@ -25,8 +25,8 @@ export function IssuesPage({
     <>
       <div className="page-header">
         <div>
-          <h1>Issues &amp; One-Click AI Repair Prompts</h1>
-          <p>Distinguishes observed CI/CD facts from analysis hypotheses. Copy a ready-to-paste fix prompt for any issue without an API key.</p>
+          <h1>Issues &amp; fix prompts</h1>
+          <p>Observed build, test, and browser errors paired with copyable fix prompts.</p>
         </div>
         <div className="row">
           <button className="btn btn-primary" onClick={() => copyText(repairPrompt, 'full AI repair prompt')}>
