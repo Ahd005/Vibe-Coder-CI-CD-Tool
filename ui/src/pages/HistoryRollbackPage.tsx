@@ -10,7 +10,16 @@ export function HistoryRollbackPage({
   onNotify,
 }: {
   activeProject: any;
-  memory: { currentDeployment: any; lastSuccessfulDeployment: any; history: any[] };
+  memory: {
+    currentAttempt: any;
+    activeRelease: any;
+    lastSuccessfulRelease: any;
+    previousSuccessfulRelease: any;
+    rollbackAvailable: boolean;
+    releases: any[];
+    attempts: any[];
+    recoveryNotices?: string[];
+  };
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, kind?: 'ok' | 'err') => void;
 }) {
@@ -20,19 +29,19 @@ export function HistoryRollbackPage({
 
   if (!activeProject) return <div className="card">Select a project to inspect deployment memory and rollbacks.</div>;
 
-  const doRollback = async (targetDeploymentId?: string) => {
+  const doRollback = async (targetReleaseId?: string) => {
     setBusy(true);
     try {
       const res = await apiRequest(`/api/projects/${activeProject.id}/rollback`, {
         method: 'POST',
         body: JSON.stringify({
-          targetDeploymentId,
+          targetReleaseId,
           approvedByUser: true,
           acknowledgeDatabaseNotRolledBack: ackDb,
         }),
       });
       await onRefresh();
-      onNotify(`Rolled back to ${res.restoredDeployment.version}. ${res.databaseNotice}`, 'ok');
+      onNotify(`Rolled back to ${res.restoredRelease.version}. ${res.databaseNotice}`, 'ok');
     } catch (err: any) {
       onNotify(err.message, 'err');
     } finally {
@@ -41,9 +50,9 @@ export function HistoryRollbackPage({
   };
 
   const comparePrevCurrent = async () => {
-    if (!memory.lastSuccessfulDeployment || !memory.currentDeployment) return;
+    if (!memory.previousSuccessfulRelease || !memory.activeRelease) return;
     const res = await apiRequest(
-      `/api/projects/${activeProject.id}/deployments/compare?from=${memory.lastSuccessfulDeployment.id}&to=${memory.currentDeployment.id}`
+      `/api/projects/${activeProject.id}/deployments/compare?from=${memory.previousSuccessfulRelease.id}&to=${memory.activeRelease.id}`
     );
     setComparison(res.comparison);
   };
@@ -53,71 +62,101 @@ export function HistoryRollbackPage({
       <div className="page-header">
         <div>
           <h1>Deployment Memory &amp; Smart Rollback</h1>
-          <p>Persistent SQLite deployment memory tracks both your current deployment and last known-good version.</p>
+          <p>Separates failed/running attempts from immutable active releases. Failed deployments never overwrite your working app.</p>
         </div>
-        {memory.currentDeployment && memory.lastSuccessfulDeployment && memory.currentDeployment.id !== memory.lastSuccessfulDeployment.id && (
+        {memory.activeRelease && memory.previousSuccessfulRelease && memory.activeRelease.id !== memory.previousSuccessfulRelease.id && (
           <button className="btn" onClick={comparePrevCurrent}>
-            <GitCompare size={14} /> Compare Previous vs Current
+            <GitCompare size={14} /> Compare Previous vs Active Release
           </button>
         )}
       </div>
 
-      <div className="grid-2">
+      {memory.recoveryNotices?.length ? (
+        <div className="banner banner-warn">
+          <strong>Startup Recovery Notices:</strong> {memory.recoveryNotices.join(' · ')}
+        </div>
+      ) : null}
+
+      <div className="grid-4">
         <div className="card">
-          <h2>CURRENT DEPLOYMENT</h2>
-          {memory.currentDeployment ? (
+          <span className="muted" style={{ fontSize: 11 }}>CURRENT ATTEMPT</span>
+          {memory.currentAttempt ? (
             <>
-              <div className="row">
-                <strong style={{ fontSize: 18 }}>{memory.currentDeployment.version}</strong>
-                {statusPill(memory.currentDeployment.status)}
-                {statusPill(memory.currentDeployment.healthStatus)}
-              </div>
-              <div className="mono muted">Commit: {memory.currentDeployment.gitCommit || 'local'} · Branch: {memory.currentDeployment.gitBranch || 'n/a'}</div>
-              <div className="mono muted">Checksum: {memory.currentDeployment.artifactChecksum.slice(0, 16)}...</div>
-              <div className="muted">Deployed: {memory.currentDeployment.deployedAt}</div>
-              {memory.currentDeployment.deployUrl && (
-                <a className="btn" style={{ width: 'fit-content' }} href={memory.currentDeployment.deployUrl} target="_blank" rel="noreferrer">
-                  <ExternalLink size={14} /> Open {memory.currentDeployment.deployUrl}
+              <strong style={{ fontSize: 16 }}>{memory.currentAttempt.version}</strong>
+              <div>{statusPill(memory.currentAttempt.status)}</div>
+              <span className="muted" style={{ fontSize: 12 }}>{memory.currentAttempt.errorMessage || 'Recorded in attempts log'}</span>
+            </>
+          ) : (
+            <span className="muted">None</span>
+          )}
+        </div>
+
+        <div className="card">
+          <span className="muted" style={{ fontSize: 11 }}>ACTIVE RELEASE (LIVE)</span>
+          {memory.activeRelease ? (
+            <>
+              <strong style={{ fontSize: 16 }}>{memory.activeRelease.version}</strong>
+              <div>{statusPill(memory.activeRelease.healthStatus)}</div>
+              {memory.activeRelease.deployUrl && (
+                <a className="mono" style={{ color: '#67e8f9' }} href={memory.activeRelease.deployUrl} target="_blank" rel="noreferrer">
+                  <ExternalLink size={12} /> {memory.activeRelease.deployUrl}
                 </a>
               )}
             </>
           ) : (
-            <p className="muted">No deployment recorded yet.</p>
+            <span className="muted">None</span>
           )}
         </div>
 
         <div className="card">
-          <h2>LAST SUCCESSFUL DEPLOYMENT</h2>
-          {memory.lastSuccessfulDeployment ? (
+          <span className="muted" style={{ fontSize: 11 }}>LAST SUCCESSFUL</span>
+          {memory.lastSuccessfulRelease ? (
             <>
-              <div className="row">
-                <strong style={{ fontSize: 18 }}>{memory.lastSuccessfulDeployment.version}</strong>
-                {statusPill(memory.lastSuccessfulDeployment.rollbackAvailable ? 'ready' : 'blocked')}
-              </div>
-              <div className="mono muted">Commit: {memory.lastSuccessfulDeployment.gitCommit || 'local'} · Checksum: {memory.lastSuccessfulDeployment.artifactChecksum.slice(0, 16)}...</div>
-              <div className="muted">Deployed: {memory.lastSuccessfulDeployment.deployedAt}</div>
-              <label className="row muted" style={{ marginTop: 8, cursor: 'pointer' }}>
-                <input type="checkbox" checked={ackDb} onChange={(e) => setAckDb(e.target.checked)} />
-                I understand artifact rollback does NOT automatically revert database migrations.
-              </label>
-              <button
-                className="btn btn-danger"
-                style={{ width: 'fit-content' }}
-                disabled={busy || !memory.lastSuccessfulDeployment.rollbackAvailable}
-                onClick={() => doRollback(memory.lastSuccessfulDeployment.id)}
-              >
-                <RotateCcw size={14} /> Roll Back to {memory.lastSuccessfulDeployment.version}
-              </button>
+              <strong style={{ fontSize: 16 }}>{memory.lastSuccessfulRelease.version}</strong>
+              <span className="mono muted">{memory.lastSuccessfulRelease.gitCommit || 'local'}</span>
+              <span className="mono muted">{memory.lastSuccessfulRelease.artifactChecksum.slice(0, 12)}...</span>
             </>
           ) : (
-            <p className="muted">No previous successful deployment available.</p>
+            <span className="muted">None</span>
+          )}
+        </div>
+
+        <div className="card">
+          <span className="muted" style={{ fontSize: 11 }}>PREVIOUS SUCCESSFUL (ROLLBACK)</span>
+          {memory.previousSuccessfulRelease ? (
+            <>
+              <strong style={{ fontSize: 16 }}>{memory.previousSuccessfulRelease.version}</strong>
+              <span className="mono muted">{memory.previousSuccessfulRelease.gitCommit || 'local'}</span>
+              <span className="mono muted">{memory.previousSuccessfulRelease.artifactChecksum.slice(0, 12)}...</span>
+            </>
+          ) : (
+            <span className="muted">None</span>
           )}
         </div>
       </div>
 
+      {memory.previousSuccessfulRelease && (
+        <div className="card">
+          <h3>Safe Artifact Rollback Gate</h3>
+          <label className="row muted" style={{ cursor: 'pointer' }}>
+            <input type="checkbox" checked={ackDb} onChange={(e) => setAckDb(e.target.checked)} />
+            I acknowledge artifact rollback verifies SHA-256 and restores the application ONLY — database migrations are NOT reverted automatically.
+          </label>
+          <div>
+            <button
+              className="btn btn-danger"
+              disabled={busy || !memory.rollbackAvailable}
+              onClick={() => doRollback(memory.previousSuccessfulRelease.id)}
+            >
+              <RotateCcw size={14} /> Roll Back to {memory.previousSuccessfulRelease.version}
+            </button>
+          </div>
+        </div>
+      )}
+
       {comparison && (
         <div className="card">
-          <h3>Deployment Comparison: {comparison.from.version} → {comparison.to.version}</h3>
+          <h3>Release Comparison: {comparison.from.version} → {comparison.to.version}</h3>
           <div className="row">
             <span className="pill pill-ok">+{comparison.addedFiles.length} added</span>
             <span className="pill pill-warn">~{comparison.modifiedFiles.length} modified</span>
@@ -133,36 +172,57 @@ export function HistoryRollbackPage({
         </div>
       )}
 
-      <div className="card">
-        <h2>Complete Deployment History ({memory.history.length})</h2>
-        {memory.history.length === 0 ? (
-          <p className="muted">Deployment history is empty.</p>
-        ) : (
-          <table className="table">
-            <thead>
-              <tr><th>Version</th><th>Status</th><th>Health</th><th>Commit</th><th>Checksum</th><th>Timestamp</th><th>Action</th></tr>
-            </thead>
-            <tbody>
-              {memory.history.map((d) => (
-                <tr key={d.id}>
-                  <td><strong>{d.version}</strong> {d.isCurrent && <span className="pill pill-info">current</span>}</td>
-                  <td>{statusPill(d.status)}</td>
-                  <td>{statusPill(d.healthStatus)}</td>
-                  <td className="mono">{d.gitCommit || 'local'}</td>
-                  <td className="mono muted">{d.artifactChecksum.slice(0, 12)}</td>
-                  <td className="muted">{new Date(d.deployedAt).toLocaleString()}</td>
-                  <td>
-                    {!d.isCurrent && d.rollbackAvailable && (
-                      <button className="btn" disabled={busy} onClick={() => doRollback(d.id)}>
-                        <RotateCcw size={13} /> Restore
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
+      <div className="grid-2">
+        <div className="card">
+          <h2>Immutable Releases ({memory.releases.length})</h2>
+          {memory.releases.length === 0 ? (
+            <p className="muted">No verified releases yet.</p>
+          ) : (
+            <table className="table">
+              <thead><tr><th>Version</th><th>Health</th><th>Checksum</th><th>Action</th></tr></thead>
+              <tbody>
+                {memory.releases.map((r) => (
+                  <tr key={r.id}>
+                    <td>
+                      <strong>{r.version}</strong>{' '}
+                      {memory.activeRelease?.id === r.id && <span className="pill pill-ok">active</span>}
+                    </td>
+                    <td>{statusPill(r.healthStatus)}</td>
+                    <td className="mono muted">{r.artifactChecksum.slice(0, 12)}</td>
+                    <td>
+                      {memory.activeRelease?.id !== r.id && r.rollbackAvailable && (
+                        <button className="btn" disabled={busy} onClick={() => doRollback(r.id)}>
+                          <RotateCcw size={13} /> Restore
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        <div className="card">
+          <h2>Deployment Attempt Log ({memory.attempts.length})</h2>
+          {memory.attempts.length === 0 ? (
+            <p className="muted">No deployment attempts yet.</p>
+          ) : (
+            <table className="table">
+              <thead><tr><th>Version</th><th>Status</th><th>Time</th><th>Note</th></tr></thead>
+              <tbody>
+                {memory.attempts.map((a) => (
+                  <tr key={a.id}>
+                    <td><strong>{a.version}</strong></td>
+                    <td>{statusPill(a.status)}</td>
+                    <td className="muted mono">{new Date(a.createdAt).toLocaleTimeString()}</td>
+                    <td className="muted">{a.errorMessage || a.securitySummary}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
       </div>
     </>
   );

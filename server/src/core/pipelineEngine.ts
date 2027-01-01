@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { PipelineRun, PipelineStage, PipelineStatus, StageStatus } from '../types.js';
-import type { VibeDatabase } from '../db/database.js';
+import type { VibeRepository } from '../db/repository.js';
 import type { SecurityEngine } from '../security/securityEngine.js';
 import type { PermissionManager } from '../security/permissionManager.js';
 import type { ProcessManager } from './processManager.js';
@@ -22,7 +22,7 @@ export class PipelineEngine {
   private readonly runningTaskByRunId = new Map<string, string>();
 
   constructor(
-    private readonly db: VibeDatabase,
+    private readonly repo: VibeRepository,
     private readonly security: SecurityEngine,
     private readonly permissions: PermissionManager,
     private readonly processManager: ProcessManager,
@@ -40,35 +40,25 @@ export class PipelineEngine {
       try {
         l(event);
       } catch {
-        // ignore broken SSE subscribers
+        // ignore closed SSE subscribers
       }
     }
   }
 
-  public listRuns(projectId?: string, limit = 25): PipelineRun[] {
+  public async listRuns(projectId?: string, limit = 25): Promise<PipelineRun[]> {
     const rows = projectId
-      ? (this.db.db
-          .prepare('SELECT * FROM pipeline_runs WHERE project_id = ? ORDER BY started_at DESC LIMIT ?')
-          .all(projectId, limit) as Array<Record<string, unknown>>)
-      : (this.db.db
-          .prepare('SELECT * FROM pipeline_runs ORDER BY started_at DESC LIMIT ?')
-          .all(limit) as Array<Record<string, unknown>>);
-
-    return rows.map((r) => this.hydrateRun(r));
+      ? await this.repo.all('SELECT * FROM pipeline_runs WHERE project_id = ? ORDER BY started_at DESC LIMIT ?', [projectId, limit])
+      : await this.repo.all('SELECT * FROM pipeline_runs ORDER BY started_at DESC LIMIT ?', [limit]);
+    return await Promise.all(rows.map((r) => this.hydrateRun(r)));
   }
 
-  public getRun(runId: string): PipelineRun | null {
-    const row = this.db.db
-      .prepare('SELECT * FROM pipeline_runs WHERE id = ?')
-      .get(runId) as Record<string, unknown> | undefined;
-    return row ? this.hydrateRun(row) : null;
+  public async getRun(runId: string): Promise<PipelineRun | null> {
+    const row = await this.repo.get('SELECT * FROM pipeline_runs WHERE id = ?', [runId]);
+    return row ? await this.hydrateRun(row) : null;
   }
 
-  private hydrateRun(row: Record<string, unknown>): PipelineRun {
-    const stageRows = this.db.db
-      .prepare('SELECT * FROM pipeline_stages WHERE run_id = ? ORDER BY sort_order ASC')
-      .all(String(row.id)) as Array<Record<string, unknown>>;
-
+  private async hydrateRun(row: Record<string, unknown>): Promise<PipelineRun> {
+    const stageRows = await this.repo.all('SELECT * FROM pipeline_stages WHERE run_id = ? ORDER BY sort_order ASC', [String(row.id)]);
     const stages: PipelineStage[] = stageRows.map((s) => ({
       id: String(s.id),
       runId: String(s.run_id),
@@ -104,23 +94,21 @@ export class PipelineEngine {
 
   public async cancelRun(runId: string): Promise<boolean> {
     const taskId = this.runningTaskByRunId.get(runId);
-    if (taskId) {
-      await this.processManager.cancelTask(taskId);
-    }
+    if (taskId) await this.processManager.cancelTask(taskId);
     const now = new Date().toISOString();
-    this.db.db
-      .prepare("UPDATE pipeline_runs SET status = 'cancelled', ended_at = ?, summary = 'Cancelled by developer.' WHERE id = ? AND status = 'running'")
-      .run(now, runId);
-    this.db.db
-      .prepare("UPDATE pipeline_stages SET status = 'cancelled', ended_at = ? WHERE run_id = ? AND status IN ('running', 'pending')")
-      .run(now, runId);
+    await this.repo.transaction([
+      {
+        sql: "UPDATE pipeline_runs SET status = 'cancelled', ended_at = ?, summary = 'Cancelled by developer.' WHERE id = ? AND status = 'running'",
+        params: [now, runId],
+      },
+      {
+        sql: "UPDATE pipeline_stages SET status = 'cancelled', ended_at = ? WHERE run_id = ? AND status IN ('running', 'pending')",
+        params: [now, runId],
+      },
+    ]);
     return true;
   }
 
-  /**
-   * Executes a real, end-to-end automated pipeline for the connected project:
-   * Env validation -> Optional Install (with approval) -> Lint/Typecheck -> Build -> Test -> Security Scan -> Readiness.
-   */
   public async runPipeline(params: {
     projectId: string;
     trigger?: 'manual' | 'mcp' | 'retest';
@@ -128,21 +116,21 @@ export class PipelineEngine {
     approveInstall?: boolean;
   }): Promise<PipelineRun> {
     const project = await this.projects.reanalyseProject(params.projectId);
+    this.permissions.validateExecutionMode(project.executionMode, this.processManager.sandboxAvailable);
+
     const analysis = project.analysis!;
     const runId = crypto.randomUUID();
     const startedAt = new Date().toISOString();
     const runStartMs = Date.now();
     const trigger = params.trigger ?? 'manual';
 
-    // Clear previous open pipeline/security issues for fresh accurate state
-    this.diagnostics.resolveOpenIssuesForProject(project.id);
+    await this.diagnostics.resolveOpenIssuesForProject(project.id);
 
-    this.db.db
-      .prepare(
-        `INSERT INTO pipeline_runs (id, project_id, status, trigger_source, git_branch, git_commit, started_at, summary)
-         VALUES (?, ?, 'running', ?, ?, ?, ?, 'Pipeline started')`
-      )
-      .run(runId, project.id, trigger, project.gitBranch ?? null, project.gitCommit ?? null, startedAt);
+    await this.repo.run(
+      `INSERT INTO pipeline_runs (id, project_id, status, trigger_source, git_branch, git_commit, started_at, summary)
+       VALUES (?, ?, 'running', ?, ?, ?, ?, 'Pipeline started')`,
+      [runId, project.id, trigger, project.gitBranch ?? null, project.gitCommit ?? null, startedAt]
+    );
 
     type PlannedStage = {
       id: string;
@@ -156,20 +144,20 @@ export class PipelineEngine {
     const allow = (t: 'install' | 'lint' | 'typecheck' | 'build' | 'test' | 'security' | 'readiness') =>
       !params.stageFilter || params.stageFilter.includes(t);
 
-    // Stage 1: Environment & Configuration Validation
     if (allow('readiness')) {
       planned.push({
         id: crypto.randomUUID(),
-        name: 'Environment & Config Validation',
+        name: 'Environment & Execution Mode Check',
         stageType: 'env_check',
-        commandDescription: 'Validate project manifests, .env references, and lockfiles',
+        commandDescription: 'Validate project manifests, execution mode, and .env references',
         exec: async () => {
           const lines: string[] = [
             `Project root: ${project.localPath}`,
+            `Execution mode: ${project.executionMode} (container sandbox available: ${this.processManager.sandboxAvailable ? 'yes' : 'no — running under local OS user account'})`,
             `Detected stack: ${analysis.frameworks.join(', ') || 'Generic'} (${analysis.languages.join(', ') || 'Unknown'})`,
+            `Primary stack first-class supported: ${analysis.primaryStackSupported ? 'Yes' : 'No (static analysis only)'}`,
             `Databases detected: ${analysis.databases.join(', ') || 'None'}`,
-            `Env variables referenced: ${analysis.envReferences.length ? analysis.envReferences.join(', ') : 'None'}`,
-            `Env files present: ${analysis.envFilesPresent.length ? analysis.envFilesPresent.join(', ') : 'None'}`,
+            `Env variables referenced (names only): ${analysis.envReferences.length ? analysis.envReferences.join(', ') : 'None'}`,
           ];
           if (analysis.missingConfigurations.length > 0) {
             lines.push('Advisory recommendations:');
@@ -181,26 +169,25 @@ export class PipelineEngine {
             status: 'passed',
             exitCode: 0,
             logs: lines.join('\n'),
-            summary: `Validated ${analysis.fileCount} files; ${analysis.missingConfigurations.length} advisory note(s).`,
+            summary: `Validated ${analysis.fileCount} files (mode: ${project.executionMode}).`,
           };
         },
       });
     }
 
-    // Detected CLI stages (install, lint, typecheck, build, test)
     for (const cmd of analysis.detectedCommands) {
       if (cmd.stageType === 'start_backend' || cmd.stageType === 'start_frontend') continue;
       if (!allow(cmd.stageType)) continue;
-
+      const stageId = crypto.randomUUID();
       planned.push({
-        id: crypto.randomUUID(),
+        id: stageId,
         name: cmd.label,
         stageType: cmd.stageType,
         commandDescription: `${cmd.command} ${cmd.args.join(' ')}`,
         exec: async () => {
           if (cmd.requiresApproval) {
             try {
-              this.permissions.requireExplicitApproval({
+              await this.permissions.requireExplicitApproval({
                 action: 'install_dependencies',
                 actor: trigger === 'mcp' ? 'mcp' : 'user',
                 projectId: project.id,
@@ -220,7 +207,6 @@ export class PipelineEngine {
 
           const taskId = `stage-${runId}-${cmd.id}`;
           this.runningTaskByRunId.set(runId, taskId);
-          const stageId = planned.find((p) => p.name === cmd.label)?.id;
           const res = await this.processManager.runCommand({
             taskId,
             command: cmd.command,
@@ -229,24 +215,13 @@ export class PipelineEngine {
             env: { CI: 'true', NODE_ENV: cmd.stageType === 'test' ? 'test' : undefined },
             timeoutMs: 180_000,
             onChunk: (chunk) => {
-              this.emit({
-                type: 'log_chunk',
-                projectId: project.id,
-                runId,
-                stageId,
-                payload: { chunk },
-              });
+              this.emit({ type: 'log_chunk', projectId: project.id, runId, stageId, payload: { chunk } });
             },
           });
           this.runningTaskByRunId.delete(runId);
 
           if (res.cancelled) {
-            return {
-              status: 'cancelled',
-              exitCode: res.exitCode,
-              logs: res.combined,
-              summary: 'Stage cancelled by developer.',
-            };
+            return { status: 'cancelled', exitCode: res.exitCode, logs: res.combined, summary: 'Stage cancelled by developer.' };
           }
           if (res.timedOut) {
             return {
@@ -265,13 +240,12 @@ export class PipelineEngine {
             summary: passed
               ? `Completed successfully in ${(res.durationMs / 1000).toFixed(2)}s.`
               : `Exited with code ${res.exitCode} after ${(res.durationMs / 1000).toFixed(2)}s.`,
-            nextAction: passed ? undefined : 'Inspect diagnostic issues and apply a verified fix.',
+            nextAction: passed ? undefined : 'Inspect diagnostic issues and use the Copy AI Fix Prompt button.',
           };
         },
       });
     }
 
-    // Security Scan Stage (Secret Detection + npm audit when package-lock.json exists)
     if (allow('security')) {
       planned.push({
         id: crypto.randomUUID(),
@@ -285,7 +259,7 @@ export class PipelineEngine {
             logLines.push(`  [${f.severity}] ${f.filePath}:${f.line} (${f.rule}) -> ${f.snippet}`);
           }
           if (findings.length > 0) {
-            this.diagnostics.recordSecretFindings(project.id, runId, findings);
+            await this.diagnostics.recordSecretFindings(project.id, runId, findings);
           }
 
           let vulnCount = 0;
@@ -307,7 +281,7 @@ export class PipelineEngine {
                 );
               }
             } catch {
-              logLines.push('Dependency audit: offline or unavailable; skipped network vulnerability lookup.');
+              logLines.push('Dependency audit: unavailable offline.');
             }
           } else {
             logLines.push('Dependency audit: no package-lock.json present (skipped npm audit).');
@@ -328,24 +302,21 @@ export class PipelineEngine {
       });
     }
 
-    // Insert all planned stages upfront so UI sees real-time progress
-    planned.forEach((s, idx) => {
-      this.db.db
-        .prepare(
-          `INSERT INTO pipeline_stages (id, run_id, sort_order, name, stage_type, status, command_description)
-           VALUES (?, ?, ?, ?, ?, 'pending', ?)`
-        )
-        .run(s.id, runId, idx, s.name, s.stageType, s.commandDescription);
-    });
+    await this.repo.transaction(
+      planned.map((s, idx) => ({
+        sql: `INSERT INTO pipeline_stages (id, run_id, sort_order, name, stage_type, status, command_description)
+              VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
+        params: [s.id, runId, idx, s.name, s.stageType, s.commandDescription],
+      }))
+    );
 
     this.emit({ type: 'run_started', projectId: project.id, runId, payload: { stageCount: planned.length } });
 
     let overallStatus: PipelineStatus = 'passed';
-    let failedStageNames: string[] = [];
+    const failedStageNames: string[] = [];
 
     for (const s of planned) {
-      // Check if cancelled
-      const currentRun = this.db.db.prepare('SELECT status FROM pipeline_runs WHERE id = ?').get(runId) as { status: string };
+      const currentRun = await this.repo.get('SELECT status FROM pipeline_runs WHERE id = ?', [runId]);
       if (currentRun?.status === 'cancelled') {
         overallStatus = 'cancelled';
         break;
@@ -353,9 +324,7 @@ export class PipelineEngine {
 
       const stStart = new Date().toISOString();
       const stMs = Date.now();
-      this.db.db
-        .prepare("UPDATE pipeline_stages SET status = 'running', started_at = ? WHERE id = ?")
-        .run(stStart, s.id);
+      await this.repo.run("UPDATE pipeline_stages SET status = 'running', started_at = ? WHERE id = ?", [stStart, s.id]);
       this.emit({ type: 'stage_updated', projectId: project.id, runId, stageId: s.id, payload: { status: 'running', name: s.name } });
 
       const result = await s.exec();
@@ -365,13 +334,11 @@ export class PipelineEngine {
       const errCount = result.status === 'failed' ? Math.max(1, (maskedLogs.match(/\berror\b/gi) || []).length) : 0;
       const warnCount = (maskedLogs.match(/\bwarn(?:ing)?\b/gi) || []).length;
 
-      this.db.db
-        .prepare(
-          `UPDATE pipeline_stages SET status = ?, ended_at = ?, duration_ms = ?, exit_code = ?,
-           output_summary = ?, logs = ?, error_count = ?, warning_count = ?, suggested_next_action = ?
-           WHERE id = ?`
-        )
-        .run(
+      await this.repo.run(
+        `UPDATE pipeline_stages SET status = ?, ended_at = ?, duration_ms = ?, exit_code = ?,
+         output_summary = ?, logs = ?, error_count = ?, warning_count = ?, suggested_next_action = ?
+         WHERE id = ?`,
+        [
           result.status,
           stEnd,
           stDur,
@@ -381,8 +348,9 @@ export class PipelineEngine {
           errCount,
           warnCount,
           result.nextAction ?? null,
-          s.id
-        );
+          s.id,
+        ]
+      );
 
       this.emit({
         type: 'stage_updated',
@@ -395,10 +363,10 @@ export class PipelineEngine {
       if (result.status === 'failed') {
         overallStatus = 'failed';
         failedStageNames.push(s.name);
-        // Generate real diagnostic issues from actual logs (except security which already recorded findings)
         if (s.stageType !== 'security') {
-          const fullStage = this.getRun(runId)!.stages.find((st) => st.id === s.id)!;
-          this.diagnostics.diagnoseFailedStage(project.id, runId, fullStage);
+          const fullRun = (await this.getRun(runId))!;
+          const fullStage = fullRun.stages.find((st) => st.id === s.id)!;
+          await this.diagnostics.diagnoseFailedStage(project.id, runId, fullStage);
         }
       } else if (result.status === 'cancelled') {
         overallStatus = 'cancelled';
@@ -415,11 +383,15 @@ export class PipelineEngine {
         ? 'Pipeline cancelled by developer.'
         : `Pipeline failed in: ${failedStageNames.join(', ')}.`;
 
-    this.db.db
-      .prepare('UPDATE pipeline_runs SET status = ?, ended_at = ?, duration_ms = ?, summary = ? WHERE id = ?')
-      .run(overallStatus, endedAt, totalMs, summary, runId);
+    await this.repo.run('UPDATE pipeline_runs SET status = ?, ended_at = ?, duration_ms = ?, summary = ? WHERE id = ?', [
+      overallStatus,
+      endedAt,
+      totalMs,
+      summary,
+      runId,
+    ]);
 
-    this.db.insertAudit(
+    await this.repo.insertAudit(
       trigger === 'mcp' ? 'mcp' : 'user',
       'pipeline.run',
       project.id,
@@ -427,7 +399,7 @@ export class PipelineEngine {
       `Run ${runId}: ${summary}`
     );
 
-    const finalRun = this.getRun(runId)!;
+    const finalRun = (await this.getRun(runId))!;
     this.emit({ type: 'run_completed', projectId: project.id, runId, payload: { status: overallStatus, summary } });
     return finalRun;
   }

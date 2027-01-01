@@ -6,8 +6,20 @@ import { startLocalApiServer } from './api/router.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uiDistDir = path.resolve(__dirname, '..', '..', '..', 'ui', 'dist');
 
+function assertNodeRuntimeCompatibility(): void {
+  const major = Number(process.versions.node.split('.')[0]);
+  if (!Number.isFinite(major) || major < 22) {
+    console.error(
+      `[VibeCI] Unsupported Node.js version (${process.version}). VibeCI requires Node.js 22+ (Node.js 26 Active LTS recommended) for built-in node:sqlite.`
+    );
+    console.error('[VibeCI] Install Node.js 26 LTS from https://nodejs.org/ and retry.');
+    process.exit(1);
+  }
+}
+
 async function main() {
-  const engine = new VibeCiEngine();
+  assertNodeRuntimeCompatibility();
+  const engine = await VibeCiEngine.create();
   const port = Number(process.env.VIBECI_PORT || 4177);
   const api = await startLocalApiServer({ engine, port, uiDistDir });
 
@@ -15,10 +27,15 @@ async function main() {
   console.log('  ╔══════════════════════════════════════════════════════════╗');
   console.log('  ║  VibeCI — Local-First AI CI/CD Engine (127.0.0.1 only)   ║');
   console.log('  ╚══════════════════════════════════════════════════════════╝');
-  console.log(`  Dashboard : ${api.url}`);
-  console.log(`  Data Dir  : ${engine.db.dataDir}`);
-  console.log(`  SQLite DB : ${engine.db.dbPath}`);
-  console.log(`  MCP Server: node "${path.resolve(__dirname, 'mcp', 'mcpServer.js')}"`);
+  console.log(`  Dashboard  : ${api.url}`);
+  console.log(`  Node.js    : ${process.version}`);
+  console.log(`  SQLite DB  : ${engine.repo.dbPath} (worker-isolated, integrity=${engine.dbIntegrity})`);
+  console.log(`  Vault      : ${engine.credentials.backendType}`);
+  console.log(`  Sandbox    : ${engine.processManager.sandboxAvailable ? 'Docker detected' : 'Not installed (Trusted Local Mode only)'}`);
+  console.log(`  MCP Server : node "${path.resolve(__dirname, 'mcp', 'mcpServer.js')}"`);
+  if (engine.startupRecoverySummary.length > 0) {
+    console.log(`  Recovery   : ${engine.startupRecoverySummary.join(' | ')}`);
+  }
   console.log('');
 
   const shutdown = async () => {

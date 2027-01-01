@@ -59,6 +59,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown, maskFn?: (
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'SAMEORIGIN',
     'Cache-Control': 'no-store',
   });
   res.end(payload);
@@ -79,7 +80,7 @@ export async function startLocalApiServer(options: {
 }): Promise<LocalApiServer> {
   const { engine } = options;
   const port = options.port ?? Number(process.env.VIBECI_PORT || 4177);
-  const token = loadOrCreateApiToken(engine.db.dataDir);
+  const token = loadOrCreateApiToken(engine.repo.dataDir);
   engine.credentials.registerSecretForMasking(token);
   const sseClients = new Set<ServerResponse>();
 
@@ -96,55 +97,82 @@ export async function startLocalApiServer(options: {
 
   const uiDistDir = options.uiDistDir ?? path.resolve(process.cwd(), 'ui', 'dist');
 
+  const isAllowedLocalHost = (hostHeader: string | undefined): boolean => {
+    if (!hostHeader) return false;
+    return /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(hostHeader.trim());
+  };
+
   const isAllowedLocalOrigin = (origin: string | undefined): boolean => {
     if (!origin) return true;
-    return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
+    return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin.trim());
   };
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
-    const pathname = url.pathname;
-    const method = (req.method ?? 'GET').toUpperCase();
-    const origin = req.headers.origin;
+    // 1. Strict Host header check (defeats DNS rebinding attacks against localhost)
+    if (!isAllowedLocalHost(req.headers.host)) {
+      sendJson(res, 403, { error: 'Forbidden: invalid Host header (DNS rebinding protection).' });
+      return;
+    }
 
+    // 2. Strict Origin validation & loopback-only CORS
+    const origin = req.headers.origin;
     if (!isAllowedLocalOrigin(origin)) {
       sendJson(res, 403, { error: 'Forbidden cross-origin access to local VibeCI engine.' });
       return;
     }
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-VibeCI-Token');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-VibeCI-Token, X-VibeCI-CSRF');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Vary', 'Origin');
     }
+
+    const method = (req.method ?? 'GET').toUpperCase();
     if (method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
       return;
     }
 
-    // Health check (unauthenticated loopback probe)
+    const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+    const pathname = url.pathname;
+
+    // Unauthenticated loopback health check
     if (pathname === '/api/health' && method === 'GET') {
-      sendJson(res, 200, { status: 'ok', service: 'vibeci', dataDir: engine.db.dataDir, localOnly: true });
+      sendJson(res, 200, {
+        status: 'ok',
+        service: 'vibeci',
+        localOnly: true,
+        nodeVersion: process.version,
+        sandboxAvailable: engine.processManager.sandboxAvailable,
+        credentialBackend: engine.credentials.backendType,
+        dbIntegrity: engine.dbIntegrity,
+      });
       return;
     }
 
-    // Same-origin local dashboard bootstrap token endpoint
+    // Same-origin local dashboard bootstrap token handshake
     if (pathname === '/api/bootstrap' && method === 'GET') {
       const fetchSite = req.headers['sec-fetch-site'];
       if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
         sendJson(res, 403, { error: 'Cross-site token bootstrap denied.' });
         return;
       }
-      // Deliberately bypass secret masker only for this loopback bootstrap handshake
       sendJson(res, 200, {
         token,
-        dataDir: engine.db.dataDir,
+        dataDir: engine.repo.dataDir,
         mcpCommand: `node "${path.resolve(process.cwd(), 'server', 'dist', 'mcp', 'mcpServer.js')}"`,
+        runtimeInfo: {
+          nodeVersion: process.version,
+          sandboxAvailable: engine.processManager.sandboxAvailable,
+          credentialBackend: engine.credentials.backendType,
+          dbIntegrity: engine.dbIntegrity,
+        },
       });
       return;
     }
 
-    // Authenticate all other /api/* requests
+    // 3. Authenticate ALL /api/* requests + CSRF check on state-changing requests
     if (pathname.startsWith('/api/')) {
       const provided = String(req.headers['x-vibeci-token'] || url.searchParams.get('token') || '');
       if (provided !== token) {
@@ -152,10 +180,18 @@ export async function startLocalApiServer(options: {
         return;
       }
 
+      if (method !== 'GET' && method !== 'HEAD') {
+        const csrfHeader = req.headers['x-vibeci-csrf'];
+        if (csrfHeader !== '1') {
+          sendJson(res, 403, { error: 'Forbidden: missing X-VibeCI-CSRF protection header on state-changing request.' });
+          return;
+        }
+      }
+
       const mask = (s: string) => engine.security.maskSecrets(s);
 
       try {
-        // SSE real-time events
+        // Authenticated SSE live pipeline stream
         if (pathname === '/api/events' && method === 'GET') {
           res.writeHead(200, {
             'Content-Type': 'text/event-stream',
@@ -170,13 +206,21 @@ export async function startLocalApiServer(options: {
 
         // Dashboard summary
         if (pathname === '/api/dashboard' && method === 'GET') {
-          sendJson(res, 200, engine.getDashboardSummary(), mask);
+          sendJson(res, 200, await engine.getDashboardSummary(), mask);
+          return;
+        }
+
+        // Database backup
+        if (pathname === '/api/system/backup' && method === 'POST') {
+          const backupPath = await engine.repo.backup('user');
+          await engine.repo.insertAudit('user', 'database.backup', null, 'succeeded', `Created SQLite backup at ${backupPath}`);
+          sendJson(res, 200, { backupPath }, mask);
           return;
         }
 
         // Projects
         if (pathname === '/api/projects' && method === 'GET') {
-          sendJson(res, 200, { projects: engine.projects.listProjects() }, mask);
+          sendJson(res, 200, { projects: await engine.projects.listProjects() }, mask);
           return;
         }
         if (pathname === '/api/projects/connect-local' && method === 'POST') {
@@ -186,6 +230,7 @@ export async function startLocalApiServer(options: {
             name: body.name ? String(body.name) : undefined,
             frontendSubdir: body.frontendSubdir ? String(body.frontendSubdir) : undefined,
             backendSubdir: body.backendSubdir ? String(body.backendSubdir) : undefined,
+            executionMode: body.executionMode ? (String(body.executionMode) as never) : undefined,
           });
           sendJson(res, 200, { project }, mask);
           return;
@@ -207,20 +252,31 @@ export async function startLocalApiServer(options: {
           const sub = projectMatch[2] || '';
 
           if (sub === '' && method === 'GET') {
-            const p = engine.projects.getProject(projectId);
+            const p = await engine.projects.getProject(projectId);
             if (!p) return sendJson(res, 404, { error: 'Project not found' });
             return sendJson(res, 200, { project: p }, mask);
           }
           if (sub === '' && method === 'DELETE') {
-            engine.projects.deleteProject(projectId);
+            await engine.projects.deleteProject(projectId);
             return sendJson(res, 200, { ok: true });
+          }
+          if (sub === 'config' && method === 'PUT') {
+            const body = await readJsonBody(req);
+            const config = await engine.projects.updateConfiguration(projectId, {
+              executionMode: body.executionMode ? (String(body.executionMode) as never) : undefined,
+              trustedScriptsApproved:
+                body.trustedScriptsApproved !== undefined ? Boolean(body.trustedScriptsApproved) : undefined,
+              deploymentPort:
+                body.deploymentPort !== undefined ? (body.deploymentPort ? Number(body.deploymentPort) : null) : undefined,
+            });
+            return sendJson(res, 200, { config }, mask);
           }
           if (sub === 'analyse' && method === 'POST') {
             const p = await engine.projects.reanalyseProject(projectId);
             return sendJson(res, 200, { project: p }, mask);
           }
           if (sub === 'pipeline/runs' && method === 'GET') {
-            return sendJson(res, 200, { runs: engine.pipelines.listRuns(projectId) }, mask);
+            return sendJson(res, 200, { runs: await engine.pipelines.listRuns(projectId) }, mask);
           }
           if (sub === 'pipeline/run' && method === 'POST') {
             const body = await readJsonBody(req);
@@ -245,22 +301,24 @@ export async function startLocalApiServer(options: {
             return sendJson(res, 200, { preview: health }, mask);
           }
           if (sub === 'issues' && method === 'GET') {
-            const project = engine.projects.getProject(projectId);
-            const issues = engine.diagnostics.listIssues(projectId);
-            const repairPrompt = engine.ai.buildCopyableRepairPrompt(project?.name ?? 'Project', issues);
+            const project = await engine.projects.getProject(projectId);
+            const fws = project?.analysis?.frameworks ?? [];
+            const issues = await engine.diagnostics.listIssues(projectId, false, fws);
+            const repairPrompt = engine.ai.buildCopyableRepairPrompt(project?.name ?? 'Project', issues, fws);
             return sendJson(res, 200, { issues, repairPrompt }, mask);
           }
           if (sub === 'ai/diagnose' && method === 'POST') {
-            const issues = engine.diagnostics.listIssues(projectId, true);
+            const project = await engine.projects.getProject(projectId);
+            const issues = await engine.diagnostics.listIssues(projectId, true, project?.analysis?.frameworks ?? []);
             const diagnosis = await engine.ai.generateAiDiagnosis(projectId, issues);
             return sendJson(res, 200, { diagnosis }, mask);
           }
           if (sub === 'fixes' && method === 'GET') {
-            return sendJson(res, 200, { fixes: engine.ai.listFixProposals(projectId) }, mask);
+            return sendJson(res, 200, { fixes: await engine.ai.listFixProposals(projectId) }, mask);
           }
           if (sub === 'fixes/propose' && method === 'POST') {
             const body = await readJsonBody(req);
-            const fix = engine.ai.proposeFix({
+            const fix = await engine.ai.proposeFix({
               projectId,
               issueId: body.issueId ? String(body.issueId) : null,
               source: (body.source as 'ai' | 'mcp' | 'heuristic') || 'ai',
@@ -284,69 +342,66 @@ export async function startLocalApiServer(options: {
           }
           if (sub === 'deployment/execute' && method === 'POST') {
             const body = await readJsonBody(req);
-            const deployment = await engine.deployments.executeLocalDeployment({
+            const result = await engine.deployments.executeLocalDeployment({
               projectId,
               approvedByUser: Boolean(body.approvedByUser),
               version: body.version ? String(body.version) : undefined,
               target: body.target ? String(body.target) : undefined,
             });
-            return sendJson(res, 200, { deployment }, mask);
+            return sendJson(res, 200, result, mask);
           }
           if (sub === 'deployments' && method === 'GET') {
-            return sendJson(res, 200, engine.deployments.getDeploymentMemory(projectId), mask);
+            return sendJson(res, 200, await engine.deployments.getDeploymentMemory(projectId), mask);
           }
           if (sub === 'deployments/compare' && method === 'GET') {
             const from = url.searchParams.get('from') ?? '';
             const to = url.searchParams.get('to') ?? '';
-            const comparison = await engine.deployments.compareDeployments(from, to);
+            const comparison = await engine.deployments.compareReleases(from, to);
             return sendJson(res, 200, { comparison }, mask);
           }
           if (sub === 'rollback' && method === 'POST') {
             const body = await readJsonBody(req);
-            const result = await engine.rollbacks.rollbackToDeployment({
+            const result = await engine.rollbacks.rollbackToRelease({
               projectId,
-              targetDeploymentId: body.targetDeploymentId ? String(body.targetDeploymentId) : undefined,
+              targetReleaseId: body.targetReleaseId ? String(body.targetReleaseId) : undefined,
               approvedByUser: Boolean(body.approvedByUser),
               acknowledgeDatabaseNotRolledBack: Boolean(body.acknowledgeDatabaseNotRolledBack),
             });
             return sendJson(res, 200, result, mask);
           }
           if (sub === 'security/scan' && method === 'POST') {
-            const p = engine.projects.getProject(projectId);
+            const p = await engine.projects.getProject(projectId);
             if (!p) return sendJson(res, 404, { error: 'Project not found' });
             const findings = engine.security.scanProjectSecrets(p.localPath);
-            engine.db.insertAudit('user', 'security.scan', projectId, 'succeeded', `Secret scan found ${findings.length} finding(s)`);
+            await engine.repo.insertAudit('user', 'security.scan', projectId, 'succeeded', `Secret scan found ${findings.length} finding(s)`);
             return sendJson(res, 200, { findings }, mask);
           }
           if (sub.startsWith('report/') && method === 'GET') {
             const format = sub.replace('report/', '');
-            const p = engine.projects.getProject(projectId);
+            const p = await engine.projects.getProject(projectId);
             if (!p) return sendJson(res, 404, { error: 'Project not found' });
-            const issues = engine.diagnostics.listIssues(projectId);
-            const mem = engine.deployments.getDeploymentMemory(projectId);
+            const fws = p.analysis?.frameworks ?? [];
+            const issues = await engine.diagnostics.listIssues(projectId, false, fws);
+            const mem = await engine.deployments.getDeploymentMemory(projectId);
             const reportData = {
               generatedAt: new Date().toISOString(),
               project: p,
-              latestRun: engine.pipelines.listRuns(projectId, 1)[0] ?? null,
+              latestRun: (await engine.pipelines.listRuns(projectId, 1))[0] ?? null,
               previewHealth: await engine.previews.inspectPreview(projectId),
               issues,
-              currentDeployment: mem.currentDeployment,
-              lastSuccessfulDeployment: mem.lastSuccessfulDeployment,
-              aiRecommendations: engine.ai.buildCopyableRepairPrompt(p.name, issues),
+              deploymentMemory: mem,
+              aiRecommendations: engine.ai.buildCopyableRepairPrompt(p.name, issues, fws),
             };
             if (format === 'json') {
-              const txt = engine.reports.generateJson(reportData);
               res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-              return res.end(txt);
+              return res.end(engine.reports.generateJson(reportData));
             }
             if (format === 'markdown' || format === 'md') {
-              const txt = engine.reports.generateMarkdown(reportData);
               res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8' });
-              return res.end(txt);
+              return res.end(engine.reports.generateMarkdown(reportData));
             }
-            const html = engine.reports.generateHtml(reportData);
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-            return res.end(html);
+            return res.end(engine.reports.generateHtml(reportData));
           }
         }
 
@@ -357,15 +412,23 @@ export async function startLocalApiServer(options: {
           return sendJson(res, 200, { ok: true });
         }
 
-        // Fix apply / reject
-        const fixApplyMatch = pathname.match(/^\/api\/fixes\/([^/]+)\/(apply|reject)$/);
-        if (fixApplyMatch && method === 'POST') {
-          const proposalId = decodeURIComponent(fixApplyMatch[1]);
-          if (fixApplyMatch[2] === 'reject') {
-            engine.ai.rejectFixProposal(proposalId);
+        // Fix apply / revert / reject
+        const fixActionMatch = pathname.match(/^\/api\/fixes\/([^/]+)\/(apply|revert|reject)$/);
+        if (fixActionMatch && method === 'POST') {
+          const proposalId = decodeURIComponent(fixActionMatch[1]);
+          const action = fixActionMatch[2];
+          if (action === 'reject') {
+            await engine.ai.rejectFixProposal(proposalId);
             return sendJson(res, 200, { ok: true });
           }
           const body = await readJsonBody(req);
+          if (action === 'revert') {
+            const reverted = await engine.ai.revertFixProposal({
+              proposalId,
+              approvedByUser: Boolean(body.approvedByUser),
+            });
+            return sendJson(res, 200, { proposal: reverted }, mask);
+          }
           const resApply = await engine.ai.applyFixProposal({
             proposalId,
             approvedByUser: Boolean(body.approvedByUser),
@@ -374,20 +437,20 @@ export async function startLocalApiServer(options: {
           return sendJson(res, 200, resApply, mask);
         }
 
-        // Deployment health check
-        const depHealthMatch = pathname.match(/^\/api\/deployments\/([^/]+)\/health$/);
-        if (depHealthMatch && method === 'GET') {
-          const h = await engine.deployments.checkDeploymentHealth(decodeURIComponent(depHealthMatch[1]));
+        // Release health check
+        const relHealthMatch = pathname.match(/^\/api\/releases\/([^/]+)\/health$/);
+        if (relHealthMatch && method === 'GET') {
+          const h = await engine.deployments.checkReleaseHealth(decodeURIComponent(relHealthMatch[1]));
           return sendJson(res, 200, h, mask);
         }
 
         // AI Provider configs
         if (pathname === '/api/ai/configs' && method === 'GET') {
-          return sendJson(res, 200, { configs: engine.ai.listConfigs() }, mask);
+          return sendJson(res, 200, { configs: await engine.ai.listConfigs() }, mask);
         }
         if (pathname === '/api/ai/configs' && method === 'POST') {
           const body = await readJsonBody(req);
-          const cfg = engine.ai.saveConfig({
+          const cfg = await engine.ai.saveConfig({
             id: body.id ? String(body.id) : undefined,
             provider: (body.provider as never) || 'ollama',
             model: String(body.model ?? 'llama3.2'),
@@ -418,7 +481,7 @@ export async function startLocalApiServer(options: {
 
         // Audit logs
         if (pathname === '/api/audit-logs' && method === 'GET') {
-          return sendJson(res, 200, { logs: engine.getAuditLogs(120) }, mask);
+          return sendJson(res, 200, { logs: await engine.getAuditLogs(120) }, mask);
         }
 
         sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });

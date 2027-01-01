@@ -1,8 +1,32 @@
 export type Severity = 'Critical' | 'High' | 'Medium' | 'Low' | 'Informational';
 
+export type ExecutionMode = 'trusted_local' | 'isolated_sandbox';
+export type SupportLevel = 'first_class' | 'detected_only';
+
 export type PipelineStatus = 'queued' | 'running' | 'passed' | 'failed' | 'cancelled' | 'interrupted';
 export type StageStatus = 'pending' | 'running' | 'passed' | 'failed' | 'skipped' | 'cancelled';
-export type DeploymentStatus = 'pending_approval' | 'deploying' | 'succeeded' | 'failed' | 'rolled_back' | 'cancelled' | 'interrupted';
+
+export type DeploymentAttemptStatus =
+  | 'queued'
+  | 'running'
+  | 'staging'
+  | 'health_check'
+  | 'activating'
+  | 'succeeded'
+  | 'failed'
+  | 'interrupted'
+  | 'rolling_back'
+  | 'rolled_back'
+  | 'cancelled';
+
+export interface ProjectConfiguration {
+  projectId: string;
+  executionMode: ExecutionMode;
+  trustedScriptsApproved: boolean;
+  deploymentPort: number | null;
+  testDatabaseUrlRef: string | null;
+  updatedAt: string;
+}
 
 export interface Project {
   id: string;
@@ -15,6 +39,8 @@ export interface Project {
   isGitRepo: boolean;
   frontendSubdir?: string | null;
   backendSubdir?: string | null;
+  executionMode: ExecutionMode;
+  config?: ProjectConfiguration | null;
   analysis?: ProjectAnalysis | null;
   createdAt: string;
   updatedAt: string;
@@ -37,11 +63,27 @@ export interface MonorepoApp {
   frameworks: string[];
 }
 
+export interface FrameworkSupportEntry {
+  name: string;
+  supportLevel: SupportLevel;
+  detected: boolean;
+  analyzed: boolean;
+  note: string;
+}
+
 export interface ProjectAnalysis {
   analyzedAt: string;
   frameworks: string[];
+  frameworkSupport: FrameworkSupportEntry[];
+  primaryStackSupported: boolean;
   languages: string[];
   databases: string[];
+  databaseIsolationSupport: Array<{
+    database: string;
+    strategy: 'isolated_sqlite_file' | 'external_test_db_required' | 'docker_optional';
+    ready: boolean;
+    note: string;
+  }>;
   packageManagers: string[];
   hasDocker: boolean;
   hasDockerCompose: boolean;
@@ -99,6 +141,7 @@ export interface DiagnosticIssue {
   filePath?: string | null;
   line?: number | null;
   symbol?: string | null;
+  observedFact: string;
   description: string;
   reproductionSteps: string;
   rootCause: string;
@@ -106,6 +149,7 @@ export interface DiagnosticIssue {
   recommendedSolution: string;
   suggestedFix: string;
   verificationProcedure: string;
+  repairPrompt?: string;
   status: 'open' | 'resolved';
   createdAt: string;
 }
@@ -113,13 +157,19 @@ export interface DiagnosticIssue {
 export interface PreviewHealth {
   projectId: string;
   running: boolean;
+  executionMode: ExecutionMode;
+  sandboxAvailable: boolean;
   startedAt?: string | null;
   frontendUrl?: string | null;
   backendUrl?: string | null;
+  backendPid?: number | null;
+  frontendPid?: number | null;
   frontendStatus: 'up' | 'down' | 'not_configured';
   backendStatus: 'up' | 'down' | 'not_configured';
   apiStatus: 'healthy' | 'degraded' | 'down' | 'unknown';
-  databaseStatus: 'isolated_ready' | 'connected' | 'error' | 'not_used';
+  databaseStatus: 'isolated_ready' | 'connected' | 'unconfigured_external' | 'error' | 'not_used';
+  databaseNote: string;
+  processStatus: 'running' | 'crashed' | 'stopped';
   isolatedDbPath?: string | null;
   checkedEndpoints: Array<{ url: string; status: number | null; ok: boolean; latencyMs: number; error?: string }>;
   runtimeErrors: Array<{ timestamp: string; source: 'frontend' | 'backend' | 'api' | 'database'; message: string }>;
@@ -136,7 +186,8 @@ export interface FixProposal {
   filePath: string;
   searchBlock: string;
   replaceBlock: string;
-  status: 'proposed' | 'approved_applied' | 'rejected' | 'failed';
+  backupPath?: string | null;
+  status: 'proposed' | 'approved_applied' | 'reverted' | 'rejected' | 'failed';
   validationRunId?: string | null;
   createdAt: string;
   appliedAt?: string | null;
@@ -144,7 +195,7 @@ export interface FixProposal {
 
 export interface DeploymentChangeSummary {
   projectId: string;
-  baseDeploymentId?: string | null;
+  baseReleaseId?: string | null;
   baseCommit?: string | null;
   currentCommit?: string | null;
   gitBranch?: string | null;
@@ -161,6 +212,7 @@ export interface DeploymentChangeSummary {
 
 export interface DeploymentReview {
   projectId: string;
+  projectName: string;
   version: string;
   target: string;
   changes: DeploymentChangeSummary;
@@ -189,29 +241,69 @@ export interface DeploymentReview {
   };
 }
 
-export interface DeploymentRecord {
+/**
+ * Immutable, checksum-verified successful release stored in `releases`.
+ */
+export interface ReleaseRecord {
   id: string;
   projectId: string;
+  attemptId: string;
   version: string;
   gitBranch?: string | null;
   gitCommit?: string | null;
-  deployedAt: string;
+  createdAt: string;
   artifactPath: string;
   artifactChecksum: string;
   target: string;
   port?: number | null;
   deployUrl?: string | null;
-  status: DeploymentStatus;
-  previousSuccessfulDeploymentId?: string | null;
-  pipelineRunId?: string | null;
-  securitySummary: string;
-  logs: string;
+  pid?: number | null;
   configFingerprint: string;
   migrationVersion: string;
   rollbackAvailable: boolean;
-  isCurrent: boolean;
-  healthStatus?: 'healthy' | 'unhealthy' | 'stopped' | 'unknown';
+  healthStatus: 'healthy' | 'unhealthy' | 'stopped' | 'unknown';
   manifestJson: string;
+}
+
+/**
+ * Every deployment attempt (succeeded, failed, interrupted, rolled_back) stored in `deployment_attempts`.
+ */
+export interface DeploymentAttemptRecord {
+  id: string;
+  projectId: string;
+  releaseId?: string | null;
+  version: string;
+  gitBranch?: string | null;
+  gitCommit?: string | null;
+  status: DeploymentAttemptStatus;
+  target: string;
+  pipelineRunId?: string | null;
+  previousActiveReleaseId?: string | null;
+  artifactPath?: string | null;
+  artifactChecksum?: string | null;
+  candidatePort?: number | null;
+  pid?: number | null;
+  securitySummary: string;
+  logs: string;
+  errorMessage?: string | null;
+  createdAt: string;
+  completedAt?: string | null;
+}
+
+/**
+ * Authoritative deployment memory per project:
+ * separates currentAttempt, activeRelease, lastSuccessfulRelease, and previousSuccessfulRelease.
+ */
+export interface ProjectDeploymentMemory {
+  projectId: string;
+  currentAttempt: DeploymentAttemptRecord | null;
+  activeRelease: ReleaseRecord | null;
+  lastSuccessfulRelease: ReleaseRecord | null;
+  previousSuccessfulRelease: ReleaseRecord | null;
+  rollbackAvailable: boolean;
+  releases: ReleaseRecord[];
+  attempts: DeploymentAttemptRecord[];
+  recoveryNotices: string[];
 }
 
 export interface AiProviderConfig {
@@ -220,6 +312,7 @@ export interface AiProviderConfig {
   model: string;
   endpoint: string;
   hasApiKey: boolean;
+  credentialRef: string | null;
   maskedApiKey: string;
   allowCodeSnippets: boolean;
   allowLogs: boolean;

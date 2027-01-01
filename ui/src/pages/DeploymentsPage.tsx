@@ -41,10 +41,14 @@ export function DeploymentsPage({
         }),
       });
       await onDeployed();
-      onNotify(
-        `Deployment ${res.deployment.version} ${res.deployment.status.toUpperCase()} (${res.deployment.deployUrl || 'snapshot'}).`,
-        res.deployment.status === 'succeeded' ? 'ok' : 'err'
-      );
+      if (res.attempt.status === 'succeeded') {
+        onNotify(`Release ${res.release.version} activated on ${res.release.deployUrl || 'snapshot'}.`, 'ok');
+      } else {
+        onNotify(
+          `Attempt ${res.attempt.version} FAILED. Active release ${res.activeRelease?.version ?? 'none'} remained untouched.`,
+          'err'
+        );
+      }
       setVersion('');
     } catch (err: any) {
       onNotify(err.message, 'err');
@@ -58,7 +62,7 @@ export function DeploymentsPage({
       <div className="page-header">
         <div>
           <h1>Change Inspection &amp; Deployment Review</h1>
-          <p>Deployment never happens silently. Inspect changes, preview health, quality, and rollback readiness before approving.</p>
+          <p>Candidate artifacts are staged (excluding .env/secrets) and health-checked BEFORE touching the active release.</p>
         </div>
         <div className="row">
           <input

@@ -1,21 +1,26 @@
-import { VibeDatabase } from '../db/database.js';
+import fs from 'node:fs';
+import { VibeRepository } from '../db/repository.js';
 import { CredentialStore } from '../security/credentialStore.js';
 import { SecurityEngine } from '../security/securityEngine.js';
 import { PermissionManager } from '../security/permissionManager.js';
-import { ProcessManager } from './processManager.js';
+import { ProcessManager, isPidAlive, killProcessTree } from './processManager.js';
 import { ProjectAnalyser } from './projectAnalyser.js';
 import { ProjectManager } from './projectManager.js';
 import { DiagnosticEngine } from './diagnosticEngine.js';
 import { PipelineEngine } from './pipelineEngine.js';
 import { PreviewEngine } from './previewEngine.js';
 import { AiIntegrationManager } from './aiProvider.js';
-import { DeploymentEngine } from './deploymentEngine.js';
+import { DeploymentEngine, computeDirectoryChecksum } from './deploymentEngine.js';
 import { RollbackManager } from './rollbackManager.js';
 import { ReportGenerator } from './reportGenerator.js';
 import type { AuditLogEntry } from '../types.js';
 
+/**
+ * Shared Application Service Layer for VibeCI.
+ * Both the Authenticated Local HTTP API and the MCP Stdio Server invoke ONLY this shared service layer.
+ */
 export class VibeCiEngine {
-  public readonly db: VibeDatabase;
+  public readonly repo: VibeRepository;
   public readonly credentials: CredentialStore;
   public readonly security: SecurityEngine;
   public readonly permissions: PermissionManager;
@@ -30,26 +35,29 @@ export class VibeCiEngine {
   public readonly rollbacks: RollbackManager;
   public readonly reports: ReportGenerator;
 
-  constructor(dataDir?: string) {
-    this.db = new VibeDatabase(dataDir);
-    this.credentials = new CredentialStore(this.db.dataDir);
+  public startupRecoverySummary: string[] = [];
+  public dbIntegrity = 'unknown';
+
+  private constructor(dataDir?: string) {
+    this.repo = new VibeRepository(dataDir);
+    this.credentials = new CredentialStore(this.repo.dataDir);
     this.security = new SecurityEngine(this.credentials);
-    this.permissions = new PermissionManager(this.db);
+    this.permissions = new PermissionManager(this.repo);
     this.processManager = new ProcessManager(this.security);
     this.analyser = new ProjectAnalyser(this.security);
-    this.projects = new ProjectManager(this.db, this.security, this.processManager, this.analyser);
-    this.diagnostics = new DiagnosticEngine(this.db, this.security);
+    this.projects = new ProjectManager(this.repo, this.security, this.permissions, this.processManager, this.analyser);
+    this.diagnostics = new DiagnosticEngine(this.repo, this.security);
     this.pipelines = new PipelineEngine(
-      this.db,
+      this.repo,
       this.security,
       this.permissions,
       this.processManager,
       this.projects,
       this.diagnostics
     );
-    this.previews = new PreviewEngine(this.db, this.processManager, this.projects, this.diagnostics);
+    this.previews = new PreviewEngine(this.repo, this.permissions, this.processManager, this.projects, this.diagnostics);
     this.ai = new AiIntegrationManager(
-      this.db,
+      this.repo,
       this.credentials,
       this.security,
       this.permissions,
@@ -57,7 +65,7 @@ export class VibeCiEngine {
       this.pipelines
     );
     this.deployments = new DeploymentEngine(
-      this.db,
+      this.repo,
       this.security,
       this.permissions,
       this.processManager,
@@ -67,7 +75,7 @@ export class VibeCiEngine {
       this.diagnostics
     );
     this.rollbacks = new RollbackManager(
-      this.db,
+      this.repo,
       this.permissions,
       this.processManager,
       this.projects,
@@ -76,10 +84,109 @@ export class VibeCiEngine {
     this.reports = new ReportGenerator(this.security);
   }
 
-  public getAuditLogs(limit = 100): AuditLogEntry[] {
-    const rows = this.db.db
-      .prepare('SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT ?')
-      .all(limit) as Array<Record<string, unknown>>;
+  public static async create(dataDir?: string): Promise<VibeCiEngine> {
+    const engine = new VibeCiEngine(dataDir);
+    const { integrity } = await engine.repo.init();
+    engine.dbIntegrity = integrity;
+    await engine.reconcileOnStartup();
+    return engine;
+  }
+
+  /**
+   * Automatic crash recovery on startup:
+   * - Reconciles incomplete pipelines, preview sessions (including orphan PIDs & temp SQLite cleanup),
+   *   and incomplete deployment attempts with real OS PID & port/checksum checks.
+   * - NEVER automatically reruns a production deployment after restart.
+   */
+  private async reconcileOnStartup(): Promise<void> {
+    const now = new Date().toISOString();
+
+    // 1. Recover interrupted pipeline runs
+    const staleRuns = await this.repo.all("SELECT id, project_id FROM pipeline_runs WHERE status IN ('running', 'queued')");
+    for (const r of staleRuns) {
+      const id = String(r.id);
+      const pid = String(r.project_id);
+      await this.repo.transaction([
+        {
+          sql: "UPDATE pipeline_runs SET status = 'interrupted', ended_at = ?, summary = 'Interrupted by unexpected shutdown; reconciled on restart.' WHERE id = ?",
+          params: [now, id],
+        },
+        {
+          sql: "UPDATE pipeline_stages SET status = 'cancelled', ended_at = ? WHERE run_id = ? AND status IN ('running', 'pending')",
+          params: [now, id],
+        },
+      ]);
+      const msg = `Recovered interrupted pipeline run ${id.slice(0, 8)}.`;
+      this.startupRecoverySummary.push(msg);
+      await this.repo.insertAudit('system', 'crash_recovery.pipeline', pid, 'succeeded', msg);
+    }
+
+    // 2. Reconcile orphaned preview sessions & clean up temp SQLite files
+    const stalePreviews = await this.repo.all("SELECT * FROM preview_sessions WHERE status = 'running'");
+    for (const pv of stalePreviews) {
+      const id = String(pv.id);
+      const projId = String(pv.project_id);
+      for (const procPid of [Number(pv.backend_pid || 0), Number(pv.frontend_pid || 0)]) {
+        if (procPid > 0 && isPidAlive(procPid)) {
+          await killProcessTree(procPid);
+        }
+      }
+      if (pv.isolated_db_path && fs.existsSync(String(pv.isolated_db_path))) {
+        try {
+          fs.unlinkSync(String(pv.isolated_db_path));
+        } catch {
+          // ignore
+        }
+      }
+      await this.repo.run("UPDATE preview_sessions SET status = 'stopped', stopped_at = ? WHERE id = ?", [now, id]);
+      const msg = `Cleaned up orphaned preview session ${id.slice(0, 8)} on restart.`;
+      this.startupRecoverySummary.push(msg);
+      await this.repo.insertAudit('system', 'crash_recovery.preview', projId, 'succeeded', msg);
+    }
+
+    // 3. Reconcile incomplete deployment attempts (PID + artifact check; NEVER auto-redeploy!)
+    const staleAttempts = await this.repo.all(
+      "SELECT * FROM deployment_attempts WHERE status IN ('queued', 'running', 'staging', 'health_check', 'activating', 'rolling_back')"
+    );
+    for (const att of staleAttempts) {
+      const id = String(att.id);
+      const projId = String(att.project_id);
+      const pidAlive = isPidAlive(att.pid ? Number(att.pid) : null);
+      const note = `Interrupted on shutdown (PID ${att.pid ?? 'none'} alive=${pidAlive}). Marked interrupted; previous active release preserved. Never auto-redeployed.`;
+      await this.repo.run(
+        "UPDATE deployment_attempts SET status = 'interrupted', error_message = ?, completed_at = ? WHERE id = ?",
+        [note, now, id]
+      );
+      this.deployments.addRecoveryNotice(projId, `Deployment attempt ${att.version} was interrupted and reconciled safely.`);
+      this.startupRecoverySummary.push(note);
+      await this.repo.insertAudit('system', 'crash_recovery.deployment', projId, 'succeeded', note);
+    }
+
+    // 4. Verify active releases (checksum + real process/HTTP health reconciliation)
+    const states = await this.repo.all('SELECT * FROM project_deployment_state WHERE active_release_id IS NOT NULL');
+    for (const st of states) {
+      const relId = String(st.active_release_id);
+      const projId = String(st.project_id);
+      const rel = await this.deployments.getRelease(relId);
+      if (!rel) continue;
+
+      const artifactExists = fs.existsSync(rel.artifactPath);
+      const checksumOk = artifactExists && computeDirectoryChecksum(rel.artifactPath) === rel.artifactChecksum;
+      const health = await this.deployments.checkReleaseHealth(rel.id);
+
+      if (!checksumOk) {
+        const msg = `Active release ${rel.version} artifact integrity warning (missing or modified on disk).`;
+        this.deployments.addRecoveryNotice(projId, msg);
+        this.startupRecoverySummary.push(msg);
+      } else if (!health.healthy && rel.deployUrl) {
+        const msg = `Active release ${rel.version} process is stopped after restart (checksum verified). Use Rollback/Redeploy to restart if desired.`;
+        this.deployments.addRecoveryNotice(projId, msg);
+      }
+    }
+  }
+
+  public async getAuditLogs(limit = 100): Promise<AuditLogEntry[]> {
+    const rows = await this.repo.all('SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT ?', [limit]);
     return rows.map((r) => ({
       id: String(r.id),
       timestamp: String(r.timestamp),
@@ -91,11 +198,14 @@ export class VibeCiEngine {
     }));
   }
 
-  public getDashboardSummary() {
-    const projects = this.projects.listProjects();
-    const runs = this.pipelines.listRuns(undefined, 30);
-    const deployments = this.deployments.listDeployments();
-    const openIssues = this.diagnostics.listAllOpenIssues();
+  public async getDashboardSummary() {
+    const [projects, runs, attempts, releases, openIssues] = await Promise.all([
+      this.projects.listProjects(),
+      this.pipelines.listRuns(undefined, 30),
+      this.deployments.listAllAttempts(30),
+      this.deployments.listAllReleases(30),
+      this.diagnostics.listAllOpenIssues(),
+    ]);
 
     const finishedRuns = runs.filter((r) => r.status === 'passed' || r.status === 'failed');
     const passedRuns = finishedRuns.filter((r) => r.status === 'passed');
@@ -105,30 +215,35 @@ export class VibeCiEngine {
     const criticalIssues = openIssues.filter((i) => i.severity === 'Critical' || i.severity === 'High');
     const securityAlerts = openIssues.filter((i) => /secret|vulnerab|security/i.test(i.category));
 
-    const currentDeployment = deployments.find((d) => d.isCurrent) ?? deployments[0] ?? null;
-    const lastSuccessfulDeployment =
-      deployments.find((d) => d.status === 'succeeded' && d.id !== currentDeployment?.id) ??
-      deployments.find((d) => d.status === 'succeeded') ??
-      null;
+    const firstProjectMem = projects[0] ? await this.deployments.getDeploymentMemory(projects[0].id) : null;
 
     return {
       projectCount: projects.length,
       latestRun: runs[0] ?? null,
       buildSuccessRate,
       totalRuns: runs.length,
-      currentDeployment,
-      lastSuccessfulDeployment,
-      recentDeployments: deployments.slice(0, 8),
+      activeRelease: firstProjectMem?.activeRelease ?? releases[0] ?? null,
+      currentAttempt: firstProjectMem?.currentAttempt ?? attempts[0] ?? null,
+      lastSuccessfulRelease: firstProjectMem?.lastSuccessfulRelease ?? releases[0] ?? null,
+      previousSuccessfulRelease: firstProjectMem?.previousSuccessfulRelease ?? null,
+      recentAttempts: attempts.slice(0, 8),
       openIssueCount: openIssues.length,
       criticalIssueCount: criticalIssues.length,
       securityAlertCount: securityAlerts.length,
       recentIssues: openIssues.slice(0, 8),
+      runtimeInfo: {
+        nodeVersion: process.version,
+        sandboxAvailable: this.processManager.sandboxAvailable,
+        credentialBackend: this.credentials.backendType,
+        dbIntegrity: this.dbIntegrity,
+        startupRecoverySummary: this.startupRecoverySummary,
+      },
     };
   }
 
   public async shutdown(): Promise<void> {
     await this.previews.stopAll();
     await this.processManager.stopAll();
-    this.db.close();
+    await this.repo.close();
   }
 }

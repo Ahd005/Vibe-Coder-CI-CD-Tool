@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import net from 'node:net';
 import type { SecurityEngine } from '../security/securityEngine.js';
 
@@ -15,15 +15,16 @@ export interface CommandResult {
 export interface ManagedProcessHandle {
   id: string;
   pid: number;
+  command: string;
+  cwd: string;
+  startedAt: string;
   child: ChildProcess;
   logs: string[];
   errors: string[];
+  isRunning: () => boolean;
   stop: () => Promise<void>;
 }
 
-/**
- * Resolves Windows .cmd wrappers for npm/npx/pnpm/yarn cleanly without arbitrary shell injection.
- */
 function resolveExecutable(cmd: string, args: string[]): { file: string; finalArgs: string[] } {
   if (process.platform === 'win32') {
     const lower = cmd.toLowerCase();
@@ -32,6 +33,32 @@ function resolveExecutable(cmd: string, args: string[]): { file: string; finalAr
     }
   }
   return { file: cmd, finalArgs: args };
+}
+
+/**
+ * Checks whether a recorded OS process ID is currently alive (used for Windows/POSIX crash recovery).
+ */
+export function isPidAlive(pid: number | null | undefined): boolean {
+  if (!pid || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function detectDockerAvailable(): boolean {
+  try {
+    execFileSync('docker', ['info', '--format', '{{.ServerVersion}}'], {
+      stdio: 'ignore',
+      timeout: 3000,
+      windowsHide: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function killProcessTree(pid: number): Promise<void> {
@@ -59,7 +86,7 @@ export async function killProcessTree(pid: number): Promise<void> {
 }
 
 export async function findFreePort(preferredStart = 4300): Promise<number> {
-  for (let port = preferredStart; port < preferredStart + 400; port++) {
+  for (let port = preferredStart; port < preferredStart + 500; port++) {
     const available = await new Promise<boolean>((resolve) => {
       const srv = net.createServer();
       srv.once('error', () => resolve(false));
@@ -70,14 +97,17 @@ export async function findFreePort(preferredStart = 4300): Promise<number> {
     });
     if (available) return port;
   }
-  throw new Error('Unable to find an available local port');
+  throw new Error('Unable to find an available local loopback port');
 }
 
 export class ProcessManager {
   private readonly activeOneShots = new Map<string, ChildProcess>();
   private readonly activeDaemons = new Map<string, ManagedProcessHandle>();
+  public readonly sandboxAvailable: boolean;
 
-  constructor(private readonly security: SecurityEngine) {}
+  constructor(private readonly security: SecurityEngine) {
+    this.sandboxAvailable = detectDockerAvailable();
+  }
 
   public async runCommand(options: {
     taskId: string;
@@ -183,6 +213,7 @@ export class ProcessManager {
     cwd: string;
     env?: Record<string, string | undefined>;
     onLog?: (line: string, isError: boolean) => void;
+    onExit?: (code: number | null) => void;
   }): ManagedProcessHandle {
     this.security.validateCommand(options.command, options.args);
     const existing = this.activeDaemons.get(options.id);
@@ -200,6 +231,7 @@ export class ProcessManager {
 
     const logs: string[] = [];
     const errors: string[] = [];
+    let exited = false;
 
     const append = (raw: string, isErr: boolean) => {
       const masked = this.security.maskSecrets(raw);
@@ -221,19 +253,26 @@ export class ProcessManager {
     const handle: ManagedProcessHandle = {
       id: options.id,
       pid: child.pid ?? 0,
+      command: `${options.command} ${options.args.join(' ')}`,
+      cwd: options.cwd,
+      startedAt: new Date().toISOString(),
       child,
       logs,
       errors,
+      isRunning: () => !exited && child.exitCode === null && isPidAlive(child.pid),
       stop: async () => {
         this.activeDaemons.delete(options.id);
-        if (child.pid && child.exitCode === null) {
+        if (child.pid && !exited && child.exitCode === null) {
           await killProcessTree(child.pid);
         }
+        exited = true;
       },
     };
 
-    child.on('close', () => {
+    child.on('close', (code) => {
+      exited = true;
       this.activeDaemons.delete(options.id);
+      options.onExit?.(code);
     });
 
     this.activeDaemons.set(options.id, handle);

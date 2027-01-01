@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Bot,
+  Database,
   FolderGit2,
   Globe,
   History,
@@ -24,7 +25,7 @@ import { SecurityCenterPage } from './pages/SecurityCenterPage';
 
 export default function App() {
   const [tab, setTab] = useState('dashboard');
-  const [bootstrap, setBootstrap] = useState<{ dataDir: string; mcpCommand: string } | null>(null);
+  const [bootstrap, setBootstrap] = useState<any>(null);
   const [summary, setSummary] = useState<any>(null);
   const [projects, setProjects] = useState<any[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string>('');
@@ -35,10 +36,15 @@ export default function App() {
   const [aiConfigs, setAiConfigs] = useState<any[]>([]);
   const [fixes, setFixes] = useState<any[]>([]);
   const [review, setReview] = useState<any>(null);
-  const [deployMemory, setDeployMemory] = useState<{ currentDeployment: any; lastSuccessfulDeployment: any; history: any[] }>({
-    currentDeployment: null,
-    lastSuccessfulDeployment: null,
-    history: [],
+  const [deployMemory, setDeployMemory] = useState<any>({
+    currentAttempt: null,
+    activeRelease: null,
+    lastSuccessfulRelease: null,
+    previousSuccessfulRelease: null,
+    rollbackAvailable: false,
+    releases: [],
+    attempts: [],
+    recoveryNotices: [],
   });
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [liveLog, setLiveLog] = useState('');
@@ -92,7 +98,7 @@ export default function App() {
     let es: EventSource | null = null;
     initApi()
       .then(async (info) => {
-        setBootstrap({ dataDir: info.dataDir, mcpCommand: info.mcpCommand });
+        setBootstrap(info);
         await refreshGlobal();
         es = new EventSource(`/api/events?token=${encodeURIComponent(getAuthToken())}`);
         es.onmessage = (evt) => {
@@ -115,9 +121,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (activeProjectId) {
-      void refreshProjectData(activeProjectId);
-    }
+    if (activeProjectId) void refreshProjectData(activeProjectId);
   }, [activeProjectId]);
 
   const runPipeline = async (approveInstall = false) => {
@@ -140,15 +144,24 @@ export default function App() {
     }
   };
 
+  const backupDb = async () => {
+    try {
+      const res = await apiRequest('/api/system/backup', { method: 'POST', body: '{}' });
+      notify(`SQLite backup saved to ${res.backupPath}`, 'ok');
+    } catch (err: any) {
+      notify(err.message, 'err');
+    }
+  };
+
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'projects', label: 'Projects', icon: FolderGit2 },
+    { id: 'projects', label: 'Projects & Analysis', icon: FolderGit2 },
     { id: 'pipeline', label: 'Pipeline & Tests', icon: Activity },
-    { id: 'preview', label: 'Live Preview', icon: Globe },
-    { id: 'issues', label: 'Issues & Reports', icon: AlertTriangle, badge: summary?.openIssueCount || 0 },
+    { id: 'preview', label: 'Live Preview & DB', icon: Globe },
+    { id: 'issues', label: 'Issues & Fix Prompts', icon: AlertTriangle, badge: summary?.openIssueCount || 0 },
     { id: 'ai', label: 'AI Assistant & MCP', icon: Bot },
     { id: 'deployments', label: 'Deploy Review', icon: Rocket },
-    { id: 'history', label: 'History & Rollbacks', icon: History },
+    { id: 'history', label: 'Releases & Rollback', icon: History },
     { id: 'security', label: 'Security Center', icon: Shield },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
@@ -197,7 +210,7 @@ export default function App() {
         </nav>
 
         <div className="muted" style={{ fontSize: 11, padding: '0 6px' }}>
-          127.0.0.1 Local Engine · SQLite Persisted
+          127.0.0.1 · Worker SQLite · Host/CSRF Protected
         </div>
       </aside>
 
@@ -240,12 +253,7 @@ export default function App() {
         )}
 
         {tab === 'preview' && (
-          <LivePreviewPage
-            activeProject={activeProject}
-            preview={preview}
-            onSetPreview={setPreview}
-            onNotify={notify}
-          />
+          <LivePreviewPage activeProject={activeProject} preview={preview} onSetPreview={setPreview} onNotify={notify} />
         )}
 
         {tab === 'issues' && (
@@ -310,19 +318,24 @@ export default function App() {
           <>
             <div className="page-header">
               <div>
-                <h1>Settings &amp; Local Engine Info</h1>
-                <p>VibeCI runs locally with zero mandatory cloud dependency.</p>
+                <h1>Settings &amp; Local Engine Diagnostics</h1>
+                <p>Zero mandatory cloud dependency. SQLite runs in an isolated worker thread with integrity verification.</p>
               </div>
+              <button className="btn btn-primary" onClick={backupDb}>
+                <Database size={14} /> Backup SQLite Now
+              </button>
             </div>
             <div className="card">
-              <h3>Local Storage &amp; MCP Entrypoint</h3>
+              <h3>Runtime &amp; Security Configuration</h3>
               <table className="table">
                 <tbody>
-                  <tr><th>Engine Binding</th><td className="mono">127.0.0.1 (Loopback Only)</td></tr>
+                  <tr><th>Engine Binding</th><td className="mono">127.0.0.1 (Loopback Only · Host &amp; CSRF Validated)</td></tr>
+                  <tr><th>Node.js Runtime</th><td className="mono">{bootstrap?.runtimeInfo?.nodeVersion}</td></tr>
+                  <tr><th>Credential Vault</th><td className="mono">{bootstrap?.runtimeInfo?.credentialBackend} (outside SQLite)</td></tr>
+                  <tr><th>Container Sandbox</th><td>{bootstrap?.runtimeInfo?.sandboxAvailable ? 'Available (Docker detected)' : 'Unavailable (Trusted Local Mode active)'}</td></tr>
+                  <tr><th>SQLite Integrity</th><td className="mono">{bootstrap?.runtimeInfo?.dbIntegrity} (WAL + Worker Thread)</td></tr>
                   <tr><th>Data Directory</th><td className="mono">{bootstrap?.dataDir}</td></tr>
                   <tr><th>MCP Server Command</th><td className="mono">{bootstrap?.mcpCommand}</td></tr>
-                  <tr><th>Permission Policy</th><td>Deny-by-default for dependency installs, file patches, deployments, and rollbacks</td></tr>
-                  <tr><th>Remote Deploy Mode</th><td>Disabled by default (local managed deployment active)</td></tr>
                 </tbody>
               </table>
             </div>

@@ -8,66 +8,70 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
+/**
+ * Scoped MCP tools delegating strictly to the shared VibeCiEngine service layer.
+ * Never directly manages SQLite or bypasses human approval gates.
+ * Operational logs go strictly to stderr; stdout is reserved exclusively for JSON-RPC frames.
+ */
 const TOOL_DEFINITIONS = [
+  // READ-ONLY TOOLS
   {
     name: 'inspect_project',
-    description: 'Inspect connected projects or a specific project metadata, Git branch, commit, and detected architecture.',
+    description: '[Read-Only] Inspect connected projects or a specific project metadata, execution mode, Git branch, and commit.',
     inputSchema: {
       type: 'object',
-      properties: { projectId: { type: 'string', description: 'Optional project ID; omit to list all connected projects.' } },
+      properties: { projectId: { type: 'string', description: 'Optional project ID; omit to list all projects.' } },
     },
   },
   {
-    name: 'analyse_project',
-    description: 'Run read-only static analysis on a connected project to detect frameworks, API routes, databases, migrations, and commands.',
-    inputSchema: {
-      type: 'object',
-      properties: { projectId: { type: 'string' } },
-      required: ['projectId'],
-    },
+    name: 'get_project_analysis',
+    description: '[Read-Only] Run read-only static analysis to detect frameworks, support levels, API routes, databases, and commands.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
   },
   {
-    name: 'run_build',
-    description: 'Execute the real detected build/typecheck pipeline stages for a project.',
-    inputSchema: {
-      type: 'object',
-      properties: { projectId: { type: 'string' } },
-      required: ['projectId'],
-    },
-  },
-  {
-    name: 'run_tests',
-    description: 'Execute the real detected test and security pipeline stages for a project.',
-    inputSchema: {
-      type: 'object',
-      properties: { projectId: { type: 'string' } },
-      required: ['projectId'],
-    },
-  },
-  {
-    name: 'inspect_application',
-    description: 'Inspect live preview health for frontend, backend, API endpoints, isolated test database, and runtime errors.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectId: { type: 'string' },
-        startIfStopped: { type: 'boolean', description: 'Start the isolated local preview if not currently running.' },
-      },
-      required: ['projectId'],
-    },
+    name: 'get_pipeline_status',
+    description: '[Read-Only] Retrieve recent pipeline run statuses and stage summaries for a project.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
   },
   {
     name: 'get_error_report',
-    description: 'Retrieve structured, secret-masked CI/CD diagnostic issues and a repair brief for a project.',
-    inputSchema: {
-      type: 'object',
-      properties: { projectId: { type: 'string' } },
-      required: ['projectId'],
-    },
+    description: '[Read-Only] Retrieve structured, secret-masked CI/CD diagnostic issues and copyable AI repair prompt.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  {
+    name: 'inspect_application_health',
+    description: '[Read-Only] Inspect live preview health for frontend, backend, API endpoints, isolated DB, and runtime errors.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  {
+    name: 'get_preview_status',
+    description: '[Read-Only] Alias for inspect_application_health returning current preview runtime state.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  {
+    name: 'get_deployment_history',
+    description: '[Read-Only] Retrieve current attempt, active release, last successful release, previous successful release, and full history.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  {
+    name: 'get_deployment_diff',
+    description: '[Read-Only] Retrieve changed files, dependencies, migrations, and optional release comparison.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  // ACTION TOOLS (strictly permission-checked; never auto-deploy or auto-mutate project files)
+  {
+    name: 'request_build',
+    description: '[Action] Run the detected build/typecheck stages for a project.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  {
+    name: 'request_test',
+    description: '[Action] Run the detected test and security scan stages for a project.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
   },
   {
     name: 'propose_code_fix',
-    description: 'Submit a targeted code fix proposal for developer review. Never mutates files until the developer approves.',
+    description: '[Action] Submit a targeted code fix proposal for developer review. Never mutates files until developer approves.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -83,116 +87,110 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
-    name: 'validate_code_changes',
-    description: 'Re-run the full verification pipeline (build, test, security) to validate recent changes.',
-    inputSchema: {
-      type: 'object',
-      properties: { projectId: { type: 'string' } },
-      required: ['projectId'],
-    },
+    name: 'request_fix_review',
+    description: '[Action] List pending fix proposals awaiting developer approval for a project.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
   },
   {
-    name: 'get_deployment_preview',
-    description: 'Generate the complete deployment review (changes, preview health, quality report, risks, rollback plan).',
+    name: 'request_deployment_review',
+    description: '[Action] Prepare a deployment review package and log an approval request for the developer (never deploys automatically).',
     inputSchema: {
       type: 'object',
-      properties: { projectId: { type: 'string' } },
-      required: ['projectId'],
-    },
-  },
-  {
-    name: 'get_deployment_history',
-    description: 'Retrieve current deployment, last successful deployment, and complete persistent deployment history.',
-    inputSchema: {
-      type: 'object',
-      properties: { projectId: { type: 'string' } },
-      required: ['projectId'],
-    },
-  },
-  {
-    name: 'request_deployment_approval',
-    description: 'Prepare a deployment review package and log an approval request for the developer (never deploys without explicit human approval).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectId: { type: 'string' },
-        version: { type: 'string' },
-      },
+      properties: { projectId: { type: 'string' }, version: { type: 'string' } },
       required: ['projectId'],
     },
   },
 ];
+
+function requireString(args: Record<string, unknown>, key: string): string {
+  const v = args[key];
+  if (typeof v !== 'string' || !v.trim()) {
+    throw new Error(`Invalid MCP input: '${key}' must be a non-empty string.`);
+  }
+  return v.trim();
+}
 
 export async function handleMcpToolCall(
   engine: VibeCiEngine,
   toolName: string,
   args: Record<string, unknown>
 ): Promise<unknown> {
-  const projectId = args.projectId ? String(args.projectId) : '';
-
   switch (toolName) {
-    case 'inspect_project':
-      return projectId ? engine.projects.getProject(projectId) : engine.projects.listProjects();
+    case 'inspect_project': {
+      const pid = typeof args.projectId === 'string' && args.projectId.trim() ? args.projectId.trim() : null;
+      return pid ? await engine.projects.getProject(pid) : await engine.projects.listProjects();
+    }
+    case 'get_project_analysis':
     case 'analyse_project':
-      return await engine.projects.reanalyseProject(projectId);
+      return await engine.projects.reanalyseProject(requireString(args, 'projectId'));
+    case 'get_pipeline_status':
+      return await engine.pipelines.listRuns(requireString(args, 'projectId'), 10);
+    case 'get_error_report': {
+      const projectId = requireString(args, 'projectId');
+      const project = await engine.projects.getProject(projectId);
+      if (!project) throw new Error(`Project not found: ${projectId}`);
+      const fws = project.analysis?.frameworks ?? [];
+      const issues = await engine.diagnostics.listIssues(projectId, true, fws);
+      const repairPrompt = engine.ai.buildCopyableRepairPrompt(project.name, issues, fws);
+      return { projectId, projectName: project.name, openIssueCount: issues.length, issues, repairPrompt };
+    }
+    case 'inspect_application_health':
+    case 'get_preview_status':
+    case 'inspect_application':
+      return await engine.previews.inspectPreview(requireString(args, 'projectId'));
+    case 'get_deployment_history':
+      return await engine.deployments.getDeploymentMemory(requireString(args, 'projectId'));
+    case 'get_deployment_diff':
+    case 'get_deployment_preview':
+      return await engine.deployments.buildDeploymentReview(requireString(args, 'projectId'));
+    case 'request_build':
     case 'run_build':
       return await engine.pipelines.runPipeline({
-        projectId,
+        projectId: requireString(args, 'projectId'),
         trigger: 'mcp',
         stageFilter: ['readiness', 'typecheck', 'lint', 'build'],
       });
+    case 'request_test':
     case 'run_tests':
+    case 'validate_code_changes':
       return await engine.pipelines.runPipeline({
-        projectId,
+        projectId: requireString(args, 'projectId'),
         trigger: 'mcp',
         stageFilter: ['test', 'security'],
       });
-    case 'inspect_application': {
-      const current = await engine.previews.inspectPreview(projectId);
-      if (!current.running && args.startIfStopped) {
-        return await engine.previews.startPreview(projectId);
-      }
-      return current;
-    }
-    case 'get_error_report': {
-      const project = engine.projects.getProject(projectId);
-      if (!project) throw new Error(`Project not found: ${projectId}`);
-      const issues = engine.diagnostics.listIssues(projectId, true);
-      const repairPrompt = engine.ai.buildCopyableRepairPrompt(project.name, issues);
-      return { projectId, projectName: project.name, openIssueCount: issues.length, issues, repairPrompt };
-    }
     case 'propose_code_fix':
-      return engine.ai.proposeFix({
-        projectId,
-        issueId: args.issueId ? String(args.issueId) : null,
+      return await engine.ai.proposeFix({
+        projectId: requireString(args, 'projectId'),
+        issueId: typeof args.issueId === 'string' ? args.issueId : null,
         source: 'mcp',
-        title: String(args.title),
-        explanation: String(args.explanation),
-        filePath: String(args.filePath),
-        searchBlock: String(args.searchBlock),
-        replaceBlock: String(args.replaceBlock),
+        title: requireString(args, 'title'),
+        explanation: requireString(args, 'explanation'),
+        filePath: requireString(args, 'filePath'),
+        searchBlock: requireString(args, 'searchBlock'),
+        replaceBlock: typeof args.replaceBlock === 'string' ? args.replaceBlock : '',
       });
-    case 'validate_code_changes':
-      return await engine.pipelines.runPipeline({ projectId, trigger: 'mcp' });
-    case 'get_deployment_preview':
-      return await engine.deployments.buildDeploymentReview(projectId);
-    case 'get_deployment_history':
-      return engine.deployments.getDeploymentMemory(projectId);
+    case 'request_fix_review':
+      return {
+        status: 'awaiting_developer_review',
+        proposals: await engine.ai.listFixProposals(requireString(args, 'projectId')),
+      };
+    case 'request_deployment_review':
     case 'request_deployment_approval': {
+      const projectId = requireString(args, 'projectId');
       const review = await engine.deployments.buildDeploymentReview(
         projectId,
-        args.version ? String(args.version) : undefined
+        typeof args.version === 'string' ? args.version : undefined
       );
-      engine.db.insertAudit(
+      await engine.repo.insertAudit(
         'mcp',
-        'deployment.request_approval',
+        'deployment.request_review',
         projectId,
         'allowed',
-        `MCP requested developer approval for ${review.version} (readiness: ${review.quality.productionReadiness})`
+        `MCP opened deployment approval review for ${review.version} (readiness: ${review.quality.productionReadiness})`
       );
       return {
         status: 'awaiting_developer_approval',
-        message: 'Deployment cannot execute automatically from MCP. Present this review to the developer to approve in the VibeCI dashboard.',
+        message: 'MCP cannot approve or execute deployments. The developer must explicitly approve this deployment in VibeCI.',
         review,
       };
     }
@@ -201,16 +199,16 @@ export async function handleMcpToolCall(
   }
 }
 
-/**
- * Starts a standard MCP stdio JSON-RPC 2.0 server when invoked directly (`node server/dist/mcp/mcpServer.js`).
- */
-export function startStdioMcpServer(dataDir?: string): void {
-  const engine = new VibeCiEngine(dataDir);
+export async function startStdioMcpServer(dataDir?: string): Promise<void> {
+  const engine = await VibeCiEngine.create(dataDir);
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const callTimestamps: number[] = [];
 
   const send = (msg: Record<string, unknown>) => {
     process.stdout.write(`${JSON.stringify(msg)}\n`);
   };
+
+  process.stderr.write('[vibeci-mcp] Ready on stdio (shared VibeCiEngine service layer)\n');
 
   rl.on('line', async (line) => {
     const trimmed = line.trim();
@@ -232,14 +230,22 @@ export function startStdioMcpServer(dataDir?: string): void {
           result: {
             protocolVersion: '2024-11-05',
             capabilities: { tools: {} },
-            serverInfo: { name: 'vibeci-mcp', version: '1.0.0' },
+            serverInfo: { name: 'vibeci-mcp', version: '2.0.0' },
           },
         });
       } else if (req.method === 'notifications/initialized') {
-        // no-op notification
+        // notification — no reply
       } else if (req.method === 'tools/list') {
         send({ jsonrpc: '2.0', id, result: { tools: TOOL_DEFINITIONS } });
       } else if (req.method === 'tools/call') {
+        // Basic rate limiting: max 60 tool calls per minute
+        const now = Date.now();
+        while (callTimestamps.length > 0 && now - callTimestamps[0] > 60_000) callTimestamps.shift();
+        if (callTimestamps.length >= 60) {
+          throw new Error('Rate limit exceeded: max 60 MCP tool calls per minute.');
+        }
+        callTimestamps.push(now);
+
         const name = String(req.params?.name ?? '');
         const toolArgs = (req.params?.arguments ?? {}) as Record<string, unknown>;
         const data = await handleMcpToolCall(engine, name, toolArgs);
@@ -247,20 +253,16 @@ export function startStdioMcpServer(dataDir?: string): void {
         send({
           jsonrpc: '2.0',
           id,
-          result: {
-            content: [{ type: 'text', text: maskedText }],
-          },
+          result: { content: [{ type: 'text', text: maskedText }] },
         });
       } else if (id !== null) {
         send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${req.method}` } });
       }
     } catch (err) {
+      const msg = engine.security.maskSecrets((err as Error).message);
+      process.stderr.write(`[vibeci-mcp] Error handling ${req.method}: ${msg}\n`);
       if (id !== null) {
-        send({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32000, message: engine.security.maskSecrets((err as Error).message) },
-        });
+        send({ jsonrpc: '2.0', id, error: { code: -32000, message: msg } });
       }
     }
   });
@@ -270,8 +272,10 @@ export function startStdioMcpServer(dataDir?: string): void {
   });
 }
 
-// Execute when run directly as CLI entrypoint
 const isDirect = process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('mcpServer.js');
 if (isDirect) {
-  startStdioMcpServer();
+  startStdioMcpServer().catch((err) => {
+    process.stderr.write(`[vibeci-mcp] Fatal startup error: ${String(err)}\n`);
+    process.exit(1);
+  });
 }

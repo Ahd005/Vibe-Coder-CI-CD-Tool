@@ -13,13 +13,13 @@ import {
 export function statusPill(status?: string | null) {
   if (!status) return <span className="pill pill-neutral">None</span>;
   const s = status.toLowerCase();
-  if (['passed', 'succeeded', 'up', 'healthy', 'connected', 'isolated_ready', 'ready', 'allowed'].includes(s)) {
+  if (['passed', 'succeeded', 'up', 'healthy', 'connected', 'isolated_ready', 'ready', 'allowed', 'first_class', 'running'].includes(s)) {
     return <span className="pill pill-ok">{status}</span>;
   }
-  if (['failed', 'down', 'unhealthy', 'blocked', 'critical', 'high', 'denied'].includes(s)) {
+  if (['failed', 'down', 'unhealthy', 'blocked', 'critical', 'high', 'denied', 'crashed'].includes(s)) {
     return <span className="pill pill-err">{status}</span>;
   }
-  if (['running', 'deploying', 'warning', 'degraded', 'medium', 'rolled_back', 'interrupted'].includes(s)) {
+  if (['deploying', 'staging', 'health_check', 'activating', 'warning', 'degraded', 'medium', 'rolled_back', 'interrupted', 'unconfigured_external', 'detected_only'].includes(s)) {
     return <span className="pill pill-warn">{status}</span>;
   }
   return <span className="pill pill-info">{status}</span>;
@@ -38,12 +38,13 @@ export function DashboardPage({
   onRunPipeline: () => void;
   busy: boolean;
 }) {
+  const runtime = summary?.runtimeInfo;
   return (
     <>
       <div className="page-header">
         <div>
           <h1>Developer DevOps Dashboard</h1>
-          <p>Local-first AI CI/CD engine running on 127.0.0.1 — all metrics come from real local execution &amp; SQLite state.</p>
+          <p>Local-first AI CI/CD engine on 127.0.0.1 · Worker-isolated SQLite · Host/CSRF protected.</p>
         </div>
         <div className="row">
           <button className="btn" onClick={() => onNavigate('projects')}>
@@ -55,6 +56,18 @@ export function DashboardPage({
         </div>
       </div>
 
+      {runtime && !runtime.sandboxAvailable && (
+        <div className="banner banner-warn">
+          <strong>Execution Mode Notice (Trusted Local Mode):</strong> No container/VM sandbox (Docker) is installed on this host. Approved project commands execute locally under your OS user account with path-boundary and allowlist checks — do not run untrusted repositories without inspection.
+        </div>
+      )}
+
+      {runtime?.startupRecoverySummary?.length > 0 && (
+        <div className="banner banner-ok">
+          <strong>Crash Recovery Reconciled:</strong> {runtime.startupRecoverySummary.join(' · ')}
+        </div>
+      )}
+
       <div className="card">
         <h3>Zero-YAML Workflow</h3>
         <div className="stepper">
@@ -62,10 +75,7 @@ export function DashboardPage({
             1. Connect &amp; Analyse
           </button>
           <span className="muted">→</span>
-          <button
-            className={`step-chip ${summary?.latestRun?.status === 'passed' ? 'done' : ''}`}
-            onClick={() => onNavigate('pipeline')}
-          >
+          <button className={`step-chip ${summary?.latestRun?.status === 'passed' ? 'done' : ''}`} onClick={() => onNavigate('pipeline')}>
             2. Build &amp; Test
           </button>
           <span className="muted">→</span>
@@ -81,10 +91,7 @@ export function DashboardPage({
             5. Review &amp; Approve
           </button>
           <span className="muted">→</span>
-          <button
-            className={`step-chip ${summary?.currentDeployment?.status === 'succeeded' ? 'done' : ''}`}
-            onClick={() => onNavigate('history')}
-          >
+          <button className={`step-chip ${summary?.activeRelease ? 'done' : ''}`} onClick={() => onNavigate('history')}>
             6. Deploy &amp; Rollback Memory
           </button>
         </div>
@@ -98,10 +105,8 @@ export function DashboardPage({
         </div>
         <div className="card">
           <span className="muted">Build Success Rate</span>
-          <div className="metric-value">
-            {summary?.buildSuccessRate != null ? `${summary.buildSuccessRate}%` : '—'}
-          </div>
-          <span className="muted">{summary?.totalRuns ?? 0} total pipeline run(s)</span>
+          <div className="metric-value">{summary?.buildSuccessRate != null ? `${summary.buildSuccessRate}%` : '—'}</div>
+          <span className="muted">{summary?.totalRuns ?? 0} real pipeline run(s)</span>
         </div>
         <div className="card">
           <span className="muted">Open Issues</span>
@@ -109,9 +114,9 @@ export function DashboardPage({
           <span className="muted">{summary?.criticalIssueCount ?? 0} critical / high</span>
         </div>
         <div className="card">
-          <span className="muted">Security Alerts</span>
+          <span className="muted">Security &amp; Vault</span>
           <div className="metric-value">{summary?.securityAlertCount ?? 0}</div>
-          <span className="muted">Secrets &amp; dependency checks</span>
+          <span className="muted mono">{runtime?.credentialBackend ?? 'vault'} · DB: {runtime?.dbIntegrity ?? 'ok'}</span>
         </div>
       </div>
 
@@ -127,54 +132,50 @@ export function DashboardPage({
               <p className="muted" style={{ margin: 0 }}>{summary.latestRun.summary}</p>
               <div className="row">
                 {summary.latestRun.stages?.map((s: any) => (
-                  <span key={s.id} className="pill pill-neutral">
-                    {s.name}: {s.status}
-                  </span>
+                  <span key={s.id} className="pill pill-neutral">{s.name}: {s.status}</span>
                 ))}
               </div>
             </>
           ) : (
-            <p className="muted">No pipeline has been executed yet. Connect a project and run your first pipeline.</p>
+            <p className="muted">No pipeline executed yet.</p>
           )}
         </div>
 
         <div className="card">
-          <h2><Rocket size={16} /> Deployment Memory</h2>
+          <h2><Rocket size={16} /> Deployment State Machine</h2>
           <div className="grid-2">
             <div>
-              <div className="muted" style={{ fontSize: 12 }}>CURRENT DEPLOYMENT</div>
-              {summary?.currentDeployment ? (
+              <div className="muted" style={{ fontSize: 11 }}>ACTIVE RELEASE (RUNNING)</div>
+              {summary?.activeRelease ? (
                 <>
-                  <div style={{ fontWeight: 700, marginTop: 4 }}>{summary.currentDeployment.version}</div>
-                  <div className="row" style={{ marginTop: 4 }}>
-                    {statusPill(summary.currentDeployment.status)}
-                    {statusPill(summary.currentDeployment.healthStatus)}
-                  </div>
-                  {summary.currentDeployment.deployUrl && (
-                    <a className="mono" style={{ color: '#67e8f9' }} href={summary.currentDeployment.deployUrl} target="_blank" rel="noreferrer">
-                      {summary.currentDeployment.deployUrl}
+                  <div style={{ fontWeight: 700, marginTop: 4 }}>{summary.activeRelease.version}</div>
+                  <div className="row" style={{ marginTop: 4 }}>{statusPill(summary.activeRelease.healthStatus)}</div>
+                  {summary.activeRelease.deployUrl && (
+                    <a className="mono" style={{ color: '#67e8f9' }} href={summary.activeRelease.deployUrl} target="_blank" rel="noreferrer">
+                      {summary.activeRelease.deployUrl}
                     </a>
                   )}
                 </>
               ) : (
-                <div className="muted" style={{ marginTop: 4 }}>No deployment yet</div>
+                <div className="muted" style={{ marginTop: 4 }}>None</div>
               )}
             </div>
             <div>
-              <div className="muted" style={{ fontSize: 12 }}>LAST SUCCESSFUL</div>
-              {summary?.lastSuccessfulDeployment ? (
+              <div className="muted" style={{ fontSize: 11 }}>LATEST ATTEMPT</div>
+              {summary?.currentAttempt ? (
                 <>
-                  <div style={{ fontWeight: 700, marginTop: 4 }}>{summary.lastSuccessfulDeployment.version}</div>
-                  <div className="muted mono" style={{ marginTop: 4 }}>
-                    {summary.lastSuccessfulDeployment.gitCommit || 'local'}
-                  </div>
-                  <button className="btn" style={{ marginTop: 8 }} onClick={() => onNavigate('history')}>
-                    <RotateCcw size={13} /> Rollback Options
-                  </button>
+                  <div style={{ fontWeight: 700, marginTop: 4 }}>{summary.currentAttempt.version}</div>
+                  <div className="row" style={{ marginTop: 4 }}>{statusPill(summary.currentAttempt.status)}</div>
                 </>
               ) : (
-                <div className="muted" style={{ marginTop: 4 }}>None recorded</div>
+                <div className="muted" style={{ marginTop: 4 }}>None</div>
               )}
+              <div className="muted" style={{ fontSize: 11, marginTop: 8 }}>
+                PREVIOUS KNOWN-GOOD: <strong>{summary?.previousSuccessfulRelease?.version ?? 'None'}</strong>
+              </div>
+              <button className="btn" style={{ marginTop: 6 }} onClick={() => onNavigate('history')}>
+                <RotateCcw size={13} /> History &amp; Rollback
+              </button>
             </div>
           </div>
         </div>
@@ -197,12 +198,12 @@ export function DashboardPage({
         </div>
 
         <div className="card">
-          <h2><ShieldAlert size={16} /> Security &amp; Local Privacy</h2>
+          <h2><ShieldAlert size={16} /> Security Architecture</h2>
           <ul className="muted" style={{ margin: 0, paddingLeft: 18, lineHeight: 1.7 }}>
-            <li>Local-only binding on <code className="mono">127.0.0.1</code> with per-installation auth token.</li>
-            <li>Project filesystem sandbox enforces canonical path boundaries &amp; blocks symlink escapes.</li>
-            <li>Secret masking redacts API keys, tokens, and passwords in logs, API responses, and exported reports.</li>
-            <li>Explicit approval gates protect dependency installs, code patches, deployments, and rollbacks.</li>
+            <li>Loopback-only (<code className="mono">127.0.0.1</code>) with Host header DNS-rebinding defense + Token + CSRF header.</li>
+            <li>SQLite isolated in a dedicated Worker Thread (<code className="mono">node:sqlite</code> never blocks HTTP/SSE).</li>
+            <li>API keys stored outside SQLite via <code className="mono">{runtime?.credentialBackend ?? 'OS vault'}</code> (refs only in DB).</li>
+            <li>Candidate health check runs BEFORE replacing the active release — failed deploys never kill live apps.</li>
           </ul>
         </div>
       </div>

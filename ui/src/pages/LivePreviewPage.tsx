@@ -17,7 +17,7 @@ export function LivePreviewPage({
   const [busy, setBusy] = useState(false);
 
   if (!activeProject) {
-    return <div className="card">Select a project to launch an isolated live preview.</div>;
+    return <div className="card">Select a project to launch a live preview.</div>;
   }
 
   const start = async () => {
@@ -25,7 +25,7 @@ export function LivePreviewPage({
     try {
       const res = await apiRequest(`/api/projects/${activeProject.id}/preview/start`, { method: 'POST' });
       onSetPreview(res.preview);
-      onNotify('Live preview started with an isolated test SQLite database.', 'ok');
+      onNotify('Live preview started.', 'ok');
     } catch (err: any) {
       onNotify(err.message, 'err');
     } finally {
@@ -39,7 +39,7 @@ export function LivePreviewPage({
       await apiRequest(`/api/projects/${activeProject.id}/preview/stop`, { method: 'POST' });
       const res = await apiRequest(`/api/projects/${activeProject.id}/preview/health`);
       onSetPreview(res.preview);
-      onNotify('Live preview stopped.', 'ok');
+      onNotify('Live preview stopped and temporary SQLite database cleaned up.', 'ok');
     } catch (err: any) {
       onNotify(err.message, 'err');
     } finally {
@@ -62,7 +62,7 @@ export function LivePreviewPage({
       <div className="page-header">
         <div>
           <h1>Full Application Live Preview</h1>
-          <p>Runs your real frontend &amp; backend against an isolated test database — never touches production DB by default.</p>
+          <p>Runs your real frontend &amp; backend on loopback with database-specific isolation adapters.</p>
         </div>
         <div className="row">
           <button className="btn btn-primary" disabled={busy} onClick={start}>
@@ -81,6 +81,18 @@ export function LivePreviewPage({
         </div>
       </div>
 
+      {preview && !preview.sandboxAvailable && (
+        <div className="banner banner-warn">
+          <strong>Execution Mode: {preview.executionMode}</strong> — Not container-sandboxed (Docker not installed). Process runs locally under your OS account.
+        </div>
+      )}
+
+      {preview?.databaseNote && (
+        <div className={`banner ${preview.databaseStatus === 'unconfigured_external' ? 'banner-warn' : 'banner-ok'}`}>
+          <strong>Database Isolation ({preview.databaseStatus}):</strong> {preview.databaseNote}
+        </div>
+      )}
+
       <div className="grid-4">
         <div className="card">
           <span className="muted">Frontend</span>
@@ -88,9 +100,9 @@ export function LivePreviewPage({
           <span className="mono muted">{preview?.frontendUrl || 'Not running'}</span>
         </div>
         <div className="card">
-          <span className="muted">Backend</span>
-          <div>{statusPill(preview?.backendStatus ?? 'not_configured')}</div>
-          <span className="mono muted">{preview?.backendUrl || 'Not running'}</span>
+          <span className="muted">Backend &amp; Process</span>
+          <div className="row">{statusPill(preview?.backendStatus ?? 'not_configured')} {statusPill(preview?.processStatus ?? 'stopped')}</div>
+          <span className="mono muted">{preview?.backendPid ? `PID ${preview.backendPid}` : 'Not running'}</span>
         </div>
         <div className="card">
           <span className="muted">API Health</span>
@@ -98,9 +110,9 @@ export function LivePreviewPage({
           <span className="muted">{preview?.checkedEndpoints?.length ?? 0} endpoint(s) probed</span>
         </div>
         <div className="card">
-          <span className="muted">Isolated Test Database</span>
+          <span className="muted">Database Adapter</span>
           <div>{statusPill(preview?.databaseStatus ?? 'not_used')}</div>
-          <span className="mono muted" style={{ wordBreak: 'break-all' }}>{preview?.isolatedDbPath || 'Created on start'}</span>
+          <span className="mono muted" style={{ wordBreak: 'break-all' }}>{preview?.isolatedDbPath || 'No temp SQLite file'}</span>
         </div>
       </div>
 

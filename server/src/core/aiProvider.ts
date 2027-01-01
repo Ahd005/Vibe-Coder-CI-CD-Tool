@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import type { AiProviderConfig, DiagnosticIssue, FixProposal } from '../types.js';
-import type { VibeDatabase } from '../db/database.js';
+import type { VibeRepository } from '../db/repository.js';
 import { CredentialStore } from '../security/credentialStore.js';
 import type { SecurityEngine } from '../security/securityEngine.js';
 import type { PermissionManager } from '../security/permissionManager.js';
@@ -10,7 +11,7 @@ import type { PipelineEngine } from './pipelineEngine.js';
 
 export class AiIntegrationManager {
   constructor(
-    private readonly db: VibeDatabase,
+    private readonly repo: VibeRepository,
     private readonly credentials: CredentialStore,
     private readonly security: SecurityEngine,
     private readonly permissions: PermissionManager,
@@ -24,7 +25,8 @@ export class AiIntegrationManager {
       provider: row.provider as AiProviderConfig['provider'],
       model: String(row.model),
       endpoint: String(row.endpoint),
-      hasApiKey: Boolean(row.encrypted_api_key),
+      hasApiKey: Boolean(row.credential_ref),
+      credentialRef: row.credential_ref ? String(row.credential_ref) : null,
       maskedApiKey: String(row.masked_api_key ?? ''),
       allowCodeSnippets: Boolean(row.allow_code_snippets),
       allowLogs: Boolean(row.allow_logs),
@@ -33,23 +35,19 @@ export class AiIntegrationManager {
     };
   }
 
-  public listConfigs(): AiProviderConfig[] {
-    const rows = this.db.db
-      .prepare('SELECT * FROM ai_configs ORDER BY is_active DESC, updated_at DESC')
-      .all() as Array<Record<string, unknown>>;
+  public async listConfigs(): Promise<AiProviderConfig[]> {
+    const rows = await this.repo.all('SELECT * FROM ai_provider_configs ORDER BY is_active DESC, updated_at DESC');
     return rows.map((r) => this.mapConfig(r));
   }
 
-  public getActiveConfig(): (AiProviderConfig & { decryptedApiKey?: string }) | null {
-    const row = this.db.db
-      .prepare('SELECT * FROM ai_configs WHERE is_active = 1 LIMIT 1')
-      .get() as Record<string, unknown> | undefined;
+  public async getActiveConfig(): Promise<(AiProviderConfig & { decryptedApiKey?: string }) | null> {
+    const row = await this.repo.get('SELECT * FROM ai_provider_configs WHERE is_active = 1 LIMIT 1');
     if (!row) return null;
     const base = this.mapConfig(row);
     let decryptedApiKey: string | undefined;
-    if (row.encrypted_api_key) {
+    if (base.credentialRef) {
       try {
-        decryptedApiKey = this.credentials.decrypt(String(row.encrypted_api_key));
+        decryptedApiKey = this.credentials.retrieveSecret(base.credentialRef);
       } catch {
         decryptedApiKey = undefined;
       }
@@ -57,7 +55,11 @@ export class AiIntegrationManager {
     return { ...base, decryptedApiKey };
   }
 
-  public saveConfig(params: {
+  /**
+   * Stores API keys strictly in the OS-protected CredentialStore OUTSIDE SQLite.
+   * SQLite stores ONLY the opaque `credential_ref`.
+   */
+  public async saveConfig(params: {
     id?: string;
     provider: AiProviderConfig['provider'];
     model: string;
@@ -66,80 +68,76 @@ export class AiIntegrationManager {
     allowCodeSnippets: boolean;
     allowLogs: boolean;
     isActive?: boolean;
-  }): AiProviderConfig {
+  }): Promise<AiProviderConfig> {
     const id = params.id || crypto.randomUUID();
     const now = new Date().toISOString();
 
     if (params.isActive !== false) {
-      this.db.db.prepare('UPDATE ai_configs SET is_active = 0').run();
+      await this.repo.run('UPDATE ai_provider_configs SET is_active = 0');
     }
 
-    const existing = this.db.db
-      .prepare('SELECT encrypted_api_key, masked_api_key FROM ai_configs WHERE id = ?')
-      .get(id) as { encrypted_api_key?: string; masked_api_key?: string } | undefined;
-
-    let encryptedKey = existing?.encrypted_api_key ?? null;
-    let maskedKey = existing?.masked_api_key ?? '';
+    const existing = await this.repo.get('SELECT credential_ref, masked_api_key FROM ai_provider_configs WHERE id = ?', [id]);
+    let credentialRef = existing?.credential_ref ? String(existing.credential_ref) : null;
+    let maskedKey = existing?.masked_api_key ? String(existing.masked_api_key) : '';
 
     if (params.apiKey && params.apiKey.trim()) {
       const clean = params.apiKey.trim();
-      encryptedKey = this.credentials.encrypt(clean);
+      credentialRef = this.credentials.storeSecret(clean, credentialRef);
       maskedKey = CredentialStore.maskKeyPreview(clean);
     }
 
-    this.db.db
-      .prepare(
-        `INSERT INTO ai_configs (id, provider, model, endpoint, encrypted_api_key, masked_api_key,
-          allow_code_snippets, allow_logs, is_active, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-          provider = excluded.provider,
-          model = excluded.model,
-          endpoint = excluded.endpoint,
-          encrypted_api_key = excluded.encrypted_api_key,
-          masked_api_key = excluded.masked_api_key,
-          allow_code_snippets = excluded.allow_code_snippets,
-          allow_logs = excluded.allow_logs,
-          is_active = excluded.is_active,
-          updated_at = excluded.updated_at`
-      )
-      .run(
+    await this.repo.run(
+      `INSERT INTO ai_provider_configs (id, provider, model, endpoint, credential_ref, masked_api_key,
+        allow_code_snippets, allow_logs, is_active, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+        provider = excluded.provider,
+        model = excluded.model,
+        endpoint = excluded.endpoint,
+        credential_ref = excluded.credential_ref,
+        masked_api_key = excluded.masked_api_key,
+        allow_code_snippets = excluded.allow_code_snippets,
+        allow_logs = excluded.allow_logs,
+        is_active = excluded.is_active,
+        updated_at = excluded.updated_at`,
+      [
         id,
         params.provider,
         params.model.trim(),
         params.endpoint.trim(),
-        encryptedKey,
+        credentialRef,
         maskedKey,
         params.allowCodeSnippets ? 1 : 0,
         params.allowLogs ? 1 : 0,
         params.isActive !== false ? 1 : 0,
-        now
-      );
+        now,
+      ]
+    );
 
-    this.db.insertAudit(
+    await this.repo.insertAudit(
       'user',
       'ai.configure_provider',
       null,
       'succeeded',
-      `Configured ${params.provider} (${params.model}) at ${params.endpoint} (key stored encrypted)`
+      `Configured ${params.provider} (${params.model}) using vault backend ${this.credentials.backendType} (SQLite holds ref only)`
     );
 
-    return this.listConfigs().find((c) => c.id === id)!;
+    const all = await this.listConfigs();
+    return all.find((c) => c.id === id)!;
   }
 
   public async testConnection(configId?: string): Promise<{ ok: boolean; latencyMs: number; message: string }> {
-    const cfg = configId
-      ? (() => {
-          const row = this.db.db.prepare('SELECT * FROM ai_configs WHERE id = ?').get(configId) as
-            | Record<string, unknown>
-            | undefined;
-          if (!row) return null;
-          return {
-            ...this.mapConfig(row),
-            decryptedApiKey: row.encrypted_api_key ? this.credentials.decrypt(String(row.encrypted_api_key)) : undefined,
-          };
-        })()
-      : this.getActiveConfig();
+    let cfg: (AiProviderConfig & { decryptedApiKey?: string }) | null;
+    if (configId) {
+      const row = await this.repo.get('SELECT * FROM ai_provider_configs WHERE id = ?', [configId]);
+      if (!row) cfg = null;
+      else {
+        const base = this.mapConfig(row);
+        cfg = { ...base, decryptedApiKey: this.credentials.retrieveSecret(base.credentialRef) };
+      }
+    } else {
+      cfg = await this.getActiveConfig();
+    }
 
     if (!cfg) {
       return { ok: false, latencyMs: 0, message: 'No active AI provider configured.' };
@@ -183,52 +181,48 @@ export class AiIntegrationManager {
     }
   }
 
-  /**
-   * Generates a clean, secret-masked AI repair prompt for pasting into Antigravity, Cursor, Claude Code, or Windsurf
-   * (zero source code dump; only targeted diagnostics & verification commands).
-   */
-  public buildCopyableRepairPrompt(projectName: string, issues: DiagnosticIssue[]): string {
+  public buildCopyableRepairPrompt(projectName: string, issues: DiagnosticIssue[], frameworks: string[] = []): string {
     const open = issues.filter((i) => i.status === 'open');
+    const stack = frameworks.length ? frameworks.join(' and ') : 'Node.js';
     if (open.length === 0) {
-      return `VibeCI verified project "${projectName}" with 0 open issues. Ready for deployment review.`;
+      return `VibeCI verified ${stack} project "${projectName}" with 0 open issues. Ready for deployment review.`;
     }
     const lines = [
-      `# VibeCI Diagnostic Repair Brief — ${projectName}`,
-      `Please diagnose and propose minimal, safe code fixes for the following ${open.length} verified CI/CD issue(s).`,
-      `Do NOT introduce hardcoded secrets or modify unrelated files.`,
+      `You are debugging my ${stack} application ("${projectName}").`,
+      '',
+      `VibeCI detected ${open.length} real CI/CD issue(s):`,
       '',
     ];
     for (const iss of open.slice(0, 10)) {
-      lines.push(`## [${iss.severity}] ${iss.id} — ${iss.category}`);
-      if (iss.filePath) lines.push(`- Location: \`${iss.filePath}${iss.line ? `:${iss.line}` : ''}\``);
-      lines.push(`- Observation: ${this.security.maskSecrets(iss.description)}`);
-      lines.push(`- Root Cause: ${this.security.maskSecrets(iss.rootCause)}`);
-      lines.push(`- Recommended Solution: ${iss.recommendedSolution}`);
-      lines.push(`- Verification: ${iss.verificationProcedure}`);
+      lines.push(`### [${iss.severity}] ${iss.id} — ${iss.category}`);
+      if (iss.filePath) lines.push(`Affected file: ${iss.filePath}${iss.line ? `:${iss.line}` : ''}`);
+      lines.push(`Observed error: ${this.security.maskSecrets(iss.observedFact || iss.description)}`);
+      lines.push(`Probable root cause: ${this.security.maskSecrets(iss.rootCause)}`);
+      lines.push(`Expected correction: ${iss.recommendedSolution}`);
+      lines.push(`Verification: ${iss.verificationProcedure}`);
       lines.push('');
     }
+    lines.push('Instructions:');
+    lines.push('- Make the smallest safe correction.');
+    lines.push('- Do not rewrite unrelated components or remove existing functionality.');
+    lines.push('- Do not introduce hardcoded secrets.');
+    lines.push('- Explain the files you intend to modify and verify with the required test command.');
     return this.security.maskSecrets(lines.join('\n'));
   }
 
-  /**
-   * Requests an AI diagnosis summary using the configured provider (or falls back cleanly to local deterministic analysis).
-   */
   public async generateAiDiagnosis(projectId: string, issues: DiagnosticIssue[]): Promise<{ provider: string; summary: string }> {
-    const project = this.projects.getProject(projectId);
+    const project = await this.projects.getProject(projectId);
     if (!project) throw new Error(`Project not found: ${projectId}`);
-    const prompt = this.buildCopyableRepairPrompt(project.name, issues);
-    const cfg = this.getActiveConfig();
+    const prompt = this.buildCopyableRepairPrompt(project.name, issues, project.analysis?.frameworks ?? []);
+    const cfg = await this.getActiveConfig();
 
     if (!cfg) {
       return {
         provider: 'local-deterministic',
-        summary:
-          `No external LLM configured. Generated local structured repair brief for ${issues.length} issue(s):\n\n` +
-          prompt,
+        summary: `No external LLM configured. Generated local structured repair brief for ${issues.length} issue(s):\n\n${prompt}`,
       };
     }
 
-    // Respect context-sharing setting: if cloud provider and allowLogs=false, do not send logs
     const sanitizedPrompt = cfg.allowLogs
       ? prompt
       : `Project ${project.name} has ${issues.length} issue(s) in categories: ${issues.map((i) => i.category).join(', ')}.`;
@@ -304,12 +298,10 @@ export class AiIntegrationManager {
     };
   }
 
-  // ---- Fix Proposal Manager (AI/MCP proposes, Developer explicitly approves & applies) ----
+  // ---- Fix Proposal Manager with Safe Patch Backup & Revert ----
 
-  public listFixProposals(projectId: string): FixProposal[] {
-    const rows = this.db.db
-      .prepare('SELECT * FROM fix_proposals WHERE project_id = ? ORDER BY created_at DESC')
-      .all(projectId) as Array<Record<string, unknown>>;
+  public async listFixProposals(projectId: string): Promise<FixProposal[]> {
+    const rows = await this.repo.all('SELECT * FROM fix_proposals WHERE project_id = ? ORDER BY created_at DESC', [projectId]);
     return rows.map((r) => this.mapProposal(r));
   }
 
@@ -324,6 +316,7 @@ export class AiIntegrationManager {
       filePath: String(r.file_path),
       searchBlock: String(r.search_block),
       replaceBlock: String(r.replace_block),
+      backupPath: r.backup_path ? String(r.backup_path) : null,
       status: r.status as FixProposal['status'],
       validationRunId: r.validation_run_id ? String(r.validation_run_id) : null,
       createdAt: String(r.created_at),
@@ -331,10 +324,7 @@ export class AiIntegrationManager {
     };
   }
 
-  /**
-   * Records a targeted code fix proposal without mutating any project file.
-   */
-  public proposeFix(params: {
+  public async proposeFix(params: {
     projectId: string;
     issueId?: string | null;
     source: 'ai' | 'mcp' | 'heuristic';
@@ -343,11 +333,10 @@ export class AiIntegrationManager {
     filePath: string;
     searchBlock: string;
     replaceBlock: string;
-  }): FixProposal {
-    const project = this.projects.getProject(params.projectId);
+  }): Promise<FixProposal> {
+    const project = await this.projects.getProject(params.projectId);
     if (!project) throw new Error(`Project not found: ${params.projectId}`);
 
-    // Verify target path stays inside project boundary and search block exists
     const safeAbs = this.security.resolveSafeProjectPath(project.localPath, params.filePath);
     if (!fs.existsSync(safeAbs)) {
       throw new Error(`Target file does not exist in project: ${params.filePath}`);
@@ -359,12 +348,10 @@ export class AiIntegrationManager {
 
     const id = `FIX-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
     const createdAt = new Date().toISOString();
-    this.db.db
-      .prepare(
-        `INSERT INTO fix_proposals (id, project_id, issue_id, source, title, explanation, file_path, search_block, replace_block, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?)`
-      )
-      .run(
+    await this.repo.run(
+      `INSERT INTO fix_proposals (id, project_id, issue_id, source, title, explanation, file_path, search_block, replace_block, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?)`,
+      [
         id,
         params.projectId,
         params.issueId ?? null,
@@ -374,10 +361,11 @@ export class AiIntegrationManager {
         params.filePath,
         params.searchBlock,
         params.replaceBlock,
-        createdAt
-      );
+        createdAt,
+      ]
+    );
 
-    this.db.insertAudit(
+    await this.repo.insertAudit(
       params.source === 'mcp' ? 'mcp' : 'ai',
       'fix.propose',
       params.projectId,
@@ -385,25 +373,20 @@ export class AiIntegrationManager {
       `Proposed fix ${id} for ${params.filePath} (awaiting developer approval)`
     );
 
-    return this.listFixProposals(params.projectId).find((f) => f.id === id)!;
+    const list = await this.listFixProposals(params.projectId);
+    return list.find((f) => f.id === id)!;
   }
 
-  /**
-   * Applies an explicitly approved fix proposal inside the sandboxed project boundary,
-   * and optionally re-runs the pipeline to validate the fix.
-   */
   public async applyFixProposal(params: {
     proposalId: string;
     approvedByUser: boolean;
     rerunValidation?: boolean;
   }): Promise<{ proposal: FixProposal; validationRunId: string | null; validationPassed: boolean | null }> {
-    const row = this.db.db
-      .prepare('SELECT * FROM fix_proposals WHERE id = ?')
-      .get(params.proposalId) as Record<string, unknown> | undefined;
+    const row = await this.repo.get('SELECT * FROM fix_proposals WHERE id = ?', [params.proposalId]);
     if (!row) throw new Error(`Fix proposal not found: ${params.proposalId}`);
     const proposal = this.mapProposal(row);
 
-    this.permissions.requireExplicitApproval({
+    await this.permissions.requireExplicitApproval({
       action: 'apply_code_fix',
       actor: 'user',
       projectId: proposal.projectId,
@@ -411,15 +394,19 @@ export class AiIntegrationManager {
       details: `Apply fix ${proposal.id} to ${proposal.filePath}`,
     });
 
-    const project = this.projects.getProject(proposal.projectId);
+    const project = await this.projects.getProject(proposal.projectId);
     if (!project) throw new Error(`Project not found: ${proposal.projectId}`);
 
     const safeAbs = this.security.resolveSafeProjectPath(project.localPath, proposal.filePath);
     const original = fs.readFileSync(safeAbs, 'utf8');
     if (!original.includes(proposal.searchBlock)) {
-      this.db.db.prepare("UPDATE fix_proposals SET status = 'failed' WHERE id = ?").run(proposal.id);
-      throw new Error(`Cannot apply fix ${proposal.id}: file contents changed since proposal was created.`);
+      await this.repo.run("UPDATE fix_proposals SET status = 'failed' WHERE id = ?", [proposal.id]);
+      throw new Error(`Patch conflict: ${proposal.filePath} changed since proposal ${proposal.id} was created.`);
     }
+
+    // Save pre-patch backup so the developer can safely revert if needed
+    const backupPath = path.join(this.repo.dataDir, 'patch-backups', `${proposal.id}.bak`);
+    fs.writeFileSync(backupPath, original, 'utf8');
 
     const updated = original.replace(proposal.searchBlock, proposal.replaceBlock);
     fs.writeFileSync(safeAbs, updated, 'utf8');
@@ -434,23 +421,50 @@ export class AiIntegrationManager {
       validationPassed = run.status === 'passed';
     }
 
-    this.db.db
-      .prepare("UPDATE fix_proposals SET status = 'approved_applied', validation_run_id = ?, applied_at = ? WHERE id = ?")
-      .run(validationRunId, appliedAt, proposal.id);
+    await this.repo.run(
+      "UPDATE fix_proposals SET status = 'approved_applied', backup_path = ?, validation_run_id = ?, applied_at = ? WHERE id = ?",
+      [backupPath, validationRunId, appliedAt, proposal.id]
+    );
 
-    this.db.insertAudit(
+    await this.repo.insertAudit(
       'user',
       'fix.apply',
       proposal.projectId,
       'succeeded',
-      `Applied approved fix ${proposal.id} to ${proposal.filePath}; validation=${validationPassed}`
+      `Applied approved fix ${proposal.id} to ${proposal.filePath} (backup saved); validation=${validationPassed}`
     );
 
-    const updatedProposal = this.listFixProposals(proposal.projectId).find((f) => f.id === proposal.id)!;
+    const updatedProposal = (await this.listFixProposals(proposal.projectId)).find((f) => f.id === proposal.id)!;
     return { proposal: updatedProposal, validationRunId, validationPassed };
   }
 
-  public rejectFixProposal(proposalId: string): void {
-    this.db.db.prepare("UPDATE fix_proposals SET status = 'rejected' WHERE id = ?").run(proposalId);
+  public async revertFixProposal(params: { proposalId: string; approvedByUser: boolean }): Promise<FixProposal> {
+    const row = await this.repo.get('SELECT * FROM fix_proposals WHERE id = ?', [params.proposalId]);
+    if (!row) throw new Error(`Fix proposal not found: ${params.proposalId}`);
+    const proposal = this.mapProposal(row);
+
+    await this.permissions.requireExplicitApproval({
+      action: 'revert_code_fix',
+      actor: 'user',
+      projectId: proposal.projectId,
+      approvedByUser: params.approvedByUser,
+      details: `Revert applied fix ${proposal.id} on ${proposal.filePath}`,
+    });
+
+    if (!proposal.backupPath || !fs.existsSync(proposal.backupPath)) {
+      throw new Error(`No patch backup found for ${proposal.id}.`);
+    }
+    const project = await this.projects.getProject(proposal.projectId);
+    if (!project) throw new Error(`Project not found: ${proposal.projectId}`);
+
+    const safeAbs = this.security.resolveSafeProjectPath(project.localPath, proposal.filePath);
+    fs.writeFileSync(safeAbs, fs.readFileSync(proposal.backupPath, 'utf8'), 'utf8');
+    await this.repo.run("UPDATE fix_proposals SET status = 'reverted' WHERE id = ?", [proposal.id]);
+    await this.repo.insertAudit('user', 'fix.revert', proposal.projectId, 'succeeded', `Reverted fix ${proposal.id} from backup`);
+    return (await this.listFixProposals(proposal.projectId)).find((f) => f.id === proposal.id)!;
+  }
+
+  public async rejectFixProposal(proposalId: string): Promise<void> {
+    await this.repo.run("UPDATE fix_proposals SET status = 'rejected' WHERE id = ?", [proposalId]);
   }
 }

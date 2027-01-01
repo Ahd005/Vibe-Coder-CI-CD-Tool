@@ -147,6 +147,10 @@ export class SecurityEngine {
     const findings: SecretFinding[] = [];
     let scanned = 0;
 
+    const gitignorePath = path.join(canonicalRoot, '.gitignore');
+    const gitignoreContent = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
+    const envIsGitignored = /^\.env\b/m.test(gitignoreContent);
+
     const walk = (dir: string) => {
       if (scanned >= maxFiles) return;
       let entries: fs.Dirent[];
@@ -158,6 +162,8 @@ export class SecurityEngine {
       for (const entry of entries) {
         if (scanned >= maxFiles) break;
         if (IGNORED_DIRS.has(entry.name)) continue;
+        // Do not flag local .env files that are properly excluded in .gitignore
+        if (envIsGitignored && /^\.env(\.local)?$/i.test(entry.name)) continue;
         const full = path.join(dir, entry.name);
         try {
           const stat = fs.lstatSync(full);

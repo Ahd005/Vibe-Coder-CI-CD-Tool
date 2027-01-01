@@ -2,33 +2,44 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  DeploymentAttemptRecord,
+  DeploymentAttemptStatus,
   DeploymentChangeSummary,
-  DeploymentRecord,
   DeploymentReview,
-  DeploymentStatus,
+  ProjectDeploymentMemory,
+  ReleaseRecord,
 } from '../types.js';
-import type { VibeDatabase } from '../db/database.js';
+import type { VibeRepository } from '../db/repository.js';
 import type { SecurityEngine } from '../security/securityEngine.js';
 import type { PermissionManager } from '../security/permissionManager.js';
 import type { ProcessManager } from './processManager.js';
-import { findFreePort } from './processManager.js';
+import { findFreePort, isPidAlive } from './processManager.js';
 import type { ProjectManager } from './projectManager.js';
 import type { PipelineEngine } from './pipelineEngine.js';
 import type { PreviewEngine } from './previewEngine.js';
 import type { DiagnosticEngine } from './diagnosticEngine.js';
 
-const COPY_SKIP = new Set(['.git', '.vibeci', 'coverage', '.cache']);
+const COPY_SKIP_NAMES = new Set(['.git', '.vibeci', 'coverage', '.cache', '.DS_Store']);
 
-function copyDirectoryRecursive(src: string, dest: string): void {
+function shouldExcludeFromArtifact(entryName: string): boolean {
+  if (COPY_SKIP_NAMES.has(entryName)) return true;
+  // Strictly exclude .env secret files (keep .env.example template only)
+  if (/^\.env(\..+)?$/i.test(entryName) && entryName.toLowerCase() !== '.env.example') return true;
+  // Exclude local dev sqlite files and private keys
+  if (/\.(sqlite|sqlite3|db|pem|key)$/i.test(entryName)) return true;
+  return false;
+}
+
+function copyArtifactDirectory(src: string, dest: string): void {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (COPY_SKIP.has(entry.name)) continue;
+    if (shouldExcludeFromArtifact(entry.name)) continue;
     const s = path.join(src, entry.name);
     const d = path.join(dest, entry.name);
     const stat = fs.lstatSync(s);
     if (stat.isSymbolicLink()) continue;
     if (stat.isDirectory()) {
-      copyDirectoryRecursive(s, d);
+      copyArtifactDirectory(s, d);
     } else if (stat.isFile()) {
       fs.copyFileSync(s, d);
     }
@@ -46,7 +57,9 @@ export function computeDirectoryChecksum(dir: string): string {
         entry.name === '.git' ||
         entry.name === 'deploy-runtime.sqlite' ||
         entry.name === 'vibeci-manifest.json'
-      ) continue;
+      ) {
+        continue;
+      }
       const full = path.join(d, entry.name);
       const st = fs.lstatSync(full);
       if (st.isSymbolicLink()) continue;
@@ -63,9 +76,29 @@ export function computeDirectoryChecksum(dir: string): string {
   return hash.digest('hex');
 }
 
+async function probeHealthUrls(baseUrl: string, attempts = 14): Promise<{ ok: boolean; matchedUrl?: string; status?: number }> {
+  const urls = [`${baseUrl}/api/health`, `${baseUrl}/health`, baseUrl];
+  for (let i = 0; i < attempts; i++) {
+    for (const u of urls) {
+      try {
+        const r = await fetch(u, { signal: AbortSignal.timeout(700) });
+        if (r.status >= 200 && r.status < 400) {
+          return { ok: true, matchedUrl: u, status: r.status };
+        }
+      } catch {
+        // retry
+      }
+    }
+    await new Promise((r) => setTimeout(r, 450));
+  }
+  return { ok: false };
+}
+
 export class DeploymentEngine {
+  private readonly recoveryNotices = new Map<string, string[]>();
+
   constructor(
-    private readonly db: VibeDatabase,
+    private readonly repo: VibeRepository,
     private readonly security: SecurityEngine,
     private readonly permissions: PermissionManager,
     private readonly processManager: ProcessManager,
@@ -75,75 +108,126 @@ export class DeploymentEngine {
     private readonly diagnostics: DiagnosticEngine
   ) {}
 
-  public mapRow(r: Record<string, unknown>): DeploymentRecord {
+  public addRecoveryNotice(projectId: string, msg: string): void {
+    const arr = this.recoveryNotices.get(projectId) ?? [];
+    arr.push(msg);
+    this.recoveryNotices.set(projectId, arr.slice(-10));
+  }
+
+  public mapRelease(r: Record<string, unknown>): ReleaseRecord {
     return {
       id: String(r.id),
       projectId: String(r.project_id),
+      attemptId: String(r.attempt_id),
       version: String(r.version),
       gitBranch: r.git_branch ? String(r.git_branch) : null,
       gitCommit: r.git_commit ? String(r.git_commit) : null,
-      deployedAt: String(r.deployed_at),
+      createdAt: String(r.created_at),
       artifactPath: String(r.artifact_path),
       artifactChecksum: String(r.artifact_checksum),
       target: String(r.target),
       port: r.port != null ? Number(r.port) : null,
       deployUrl: r.deploy_url ? String(r.deploy_url) : null,
-      status: r.status as DeploymentStatus,
-      previousSuccessfulDeploymentId: r.previous_successful_deployment_id
-        ? String(r.previous_successful_deployment_id)
-        : null,
-      pipelineRunId: r.pipeline_run_id ? String(r.pipeline_run_id) : null,
-      securitySummary: String(r.security_summary ?? ''),
-      logs: String(r.logs ?? ''),
+      pid: r.pid != null ? Number(r.pid) : null,
       configFingerprint: String(r.config_fingerprint ?? ''),
       migrationVersion: String(r.migration_version ?? 'none'),
       rollbackAvailable: Boolean(r.rollback_available),
-      isCurrent: Boolean(r.is_current),
-      healthStatus: (r.health_status as DeploymentRecord['healthStatus']) ?? 'unknown',
+      healthStatus: (r.health_status as ReleaseRecord['healthStatus']) ?? 'unknown',
       manifestJson: String(r.manifest_json ?? '{}'),
     };
   }
 
-  public listDeployments(projectId?: string): DeploymentRecord[] {
-    const rows = projectId
-      ? (this.db.db
-          .prepare('SELECT * FROM deployments WHERE project_id = ? ORDER BY deployed_at DESC')
-          .all(projectId) as Array<Record<string, unknown>>)
-      : (this.db.db
-          .prepare('SELECT * FROM deployments ORDER BY deployed_at DESC LIMIT 50')
-          .all() as Array<Record<string, unknown>>);
-    return rows.map((r) => this.mapRow(r));
+  public mapAttempt(r: Record<string, unknown>): DeploymentAttemptRecord {
+    return {
+      id: String(r.id),
+      projectId: String(r.project_id),
+      releaseId: r.release_id ? String(r.release_id) : null,
+      version: String(r.version),
+      gitBranch: r.git_branch ? String(r.git_branch) : null,
+      gitCommit: r.git_commit ? String(r.git_commit) : null,
+      status: r.status as DeploymentAttemptStatus,
+      target: String(r.target),
+      pipelineRunId: r.pipeline_run_id ? String(r.pipeline_run_id) : null,
+      previousActiveReleaseId: r.previous_active_release_id ? String(r.previous_active_release_id) : null,
+      artifactPath: r.artifact_path ? String(r.artifact_path) : null,
+      artifactChecksum: r.artifact_checksum ? String(r.artifact_checksum) : null,
+      candidatePort: r.candidate_port != null ? Number(r.candidate_port) : null,
+      pid: r.pid != null ? Number(r.pid) : null,
+      securitySummary: String(r.security_summary ?? ''),
+      logs: String(r.logs ?? ''),
+      errorMessage: r.error_message ? String(r.error_message) : null,
+      createdAt: String(r.created_at),
+      completedAt: r.completed_at ? String(r.completed_at) : null,
+    };
   }
 
-  public getDeployment(id: string): DeploymentRecord | null {
-    const row = this.db.db
-      .prepare('SELECT * FROM deployments WHERE id = ?')
-      .get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapRow(row) : null;
+  public async getRelease(releaseId: string): Promise<ReleaseRecord | null> {
+    const row = await this.repo.get('SELECT * FROM releases WHERE id = ?', [releaseId]);
+    return row ? this.mapRelease(row) : null;
   }
 
-  public getDeploymentMemory(projectId: string): {
-    currentDeployment: DeploymentRecord | null;
-    lastSuccessfulDeployment: DeploymentRecord | null;
-    history: DeploymentRecord[];
-  } {
-    const history = this.listDeployments(projectId);
-    const currentDeployment = history.find((d) => d.isCurrent) ?? history[0] ?? null;
-    const lastSuccessfulDeployment =
-      history.find((d) => d.status === 'succeeded' && d.id !== currentDeployment?.id) ??
-      history.find((d) => d.status === 'succeeded') ??
-      null;
-    return { currentDeployment, lastSuccessfulDeployment, history };
+  public async getAttempt(attemptId: string): Promise<DeploymentAttemptRecord | null> {
+    const row = await this.repo.get('SELECT * FROM deployment_attempts WHERE id = ?', [attemptId]);
+    return row ? this.mapAttempt(row) : null;
   }
 
-  public async computeChanges(projectId: string, baseDeploymentId?: string | null): Promise<DeploymentChangeSummary> {
-    const project = this.projects.getProject(projectId);
+  public async listAllAttempts(limit = 50): Promise<DeploymentAttemptRecord[]> {
+    const rows = await this.repo.all('SELECT * FROM deployment_attempts ORDER BY created_at DESC LIMIT ?', [limit]);
+    return rows.map((r) => this.mapAttempt(r));
+  }
+
+  public async listAllReleases(limit = 50): Promise<ReleaseRecord[]> {
+    const rows = await this.repo.all('SELECT * FROM releases ORDER BY created_at DESC LIMIT ?', [limit]);
+    return rows.map((r) => this.mapRelease(r));
+  }
+
+  public async getDeploymentMemory(projectId: string): Promise<ProjectDeploymentMemory> {
+    const stateRow = await this.repo.get('SELECT * FROM project_deployment_state WHERE project_id = ?', [projectId]);
+    const releaseRows = await this.repo.all('SELECT * FROM releases WHERE project_id = ? ORDER BY created_at DESC', [projectId]);
+    const attemptRows = await this.repo.all('SELECT * FROM deployment_attempts WHERE project_id = ? ORDER BY created_at DESC', [projectId]);
+
+    const releases = releaseRows.map((r) => this.mapRelease(r));
+    const attempts = attemptRows.map((r) => this.mapAttempt(r));
+
+    const activeRelease = stateRow?.active_release_id
+      ? releases.find((r) => r.id === String(stateRow.active_release_id)) ?? null
+      : null;
+    const currentAttempt = stateRow?.current_attempt_id
+      ? attempts.find((a) => a.id === String(stateRow.current_attempt_id)) ?? attempts[0] ?? null
+      : attempts[0] ?? null;
+    const lastSuccessfulRelease = stateRow?.last_successful_release_id
+      ? releases.find((r) => r.id === String(stateRow.last_successful_release_id)) ?? releases[0] ?? null
+      : releases[0] ?? null;
+    const previousSuccessfulRelease = stateRow?.previous_successful_release_id
+      ? releases.find((r) => r.id === String(stateRow.previous_successful_release_id)) ?? null
+      : releases.find((r) => r.id !== lastSuccessfulRelease?.id) ?? null;
+
+    const rollbackTarget =
+      previousSuccessfulRelease && previousSuccessfulRelease.id !== activeRelease?.id
+        ? previousSuccessfulRelease
+        : releases.find((r) => r.id !== activeRelease?.id && r.rollbackAvailable) ?? null;
+
+    return {
+      projectId,
+      currentAttempt,
+      activeRelease,
+      lastSuccessfulRelease,
+      previousSuccessfulRelease,
+      rollbackAvailable: Boolean(rollbackTarget && fs.existsSync(rollbackTarget.artifactPath)),
+      releases,
+      attempts,
+      recoveryNotices: this.recoveryNotices.get(projectId) ?? [],
+    };
+  }
+
+  public async computeChanges(projectId: string, baseReleaseId?: string | null): Promise<DeploymentChangeSummary> {
+    const project = await this.projects.getProject(projectId);
     if (!project) throw new Error(`Project not found: ${projectId}`);
 
-    const memory = this.getDeploymentMemory(projectId);
-    const baseDep = baseDeploymentId
-      ? this.getDeployment(baseDeploymentId)
-      : memory.lastSuccessfulDeployment ?? memory.currentDeployment;
+    const memory = await this.getDeploymentMemory(projectId);
+    const baseRelease = baseReleaseId
+      ? await this.getRelease(baseReleaseId)
+      : memory.activeRelease ?? memory.lastSuccessfulRelease;
 
     const addedFiles: string[] = [];
     const modifiedFiles: string[] = [];
@@ -151,11 +235,10 @@ export class DeploymentEngine {
     const commitLog: string[] = [];
 
     if (project.isGitRepo) {
-      // Working tree status
       const stRes = await this.processManager.runCommand({
         taskId: `git-status-${crypto.randomUUID()}`,
         command: 'git',
-        args: ['status', '--porcelain'],
+        args: ['-c', 'core.hooksPath=NUL', 'status', '--porcelain'],
         cwd: project.localPath,
         timeoutMs: 10_000,
       });
@@ -168,12 +251,11 @@ export class DeploymentEngine {
         else modifiedFiles.push(file);
       }
 
-      // Compare against last deployed commit if different
-      if (baseDep?.gitCommit && project.gitCommit && baseDep.gitCommit !== project.gitCommit) {
+      if (baseRelease?.gitCommit && project.gitCommit && baseRelease.gitCommit !== project.gitCommit) {
         const diffRes = await this.processManager.runCommand({
           taskId: `git-diff-names-${crypto.randomUUID()}`,
           command: 'git',
-          args: ['diff', '--name-status', `${baseDep.gitCommit}..HEAD`],
+          args: ['-c', 'core.hooksPath=NUL', 'diff', '--name-status', `${baseRelease.gitCommit}..HEAD`],
           cwd: project.localPath,
           timeoutMs: 10_000,
         });
@@ -189,43 +271,39 @@ export class DeploymentEngine {
       const logRes = await this.processManager.runCommand({
         taskId: `git-log-${crypto.randomUUID()}`,
         command: 'git',
-        args: ['log', '-n', '8', '--oneline'],
+        args: ['-c', 'core.hooksPath=NUL', 'log', '-n', '8', '--oneline'],
         cwd: project.localPath,
         timeoutMs: 10_000,
       });
       for (const l of logRes.stdout.split(/\r?\n/)) {
         if (l.trim()) commitLog.push(l.trim());
       }
-    } else if (baseDep && fs.existsSync(baseDep.artifactPath)) {
-      // Compare filesystem snapshot against last deployment artifact when not a Git repo
-      const snapFiles = new Map<string, string>();
-      const curFiles = new Map<string, string>();
-      const hashFiles = (root: string, targetMap: Map<string, string>) => {
+    } else if (baseRelease && fs.existsSync(baseRelease.artifactPath)) {
+      const hashFiles = (root: string) => {
+        const map = new Map<string, string>();
         const walk = (dir: string) => {
           for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (COPY_SKIP.has(e.name) || e.name === 'node_modules') continue;
+            if (shouldExcludeFromArtifact(e.name) || e.name === 'node_modules' || e.name === 'vibeci-manifest.json') continue;
             const full = path.join(dir, e.name);
             const s = fs.lstatSync(full);
             if (s.isSymbolicLink()) continue;
             if (s.isDirectory()) walk(full);
             else if (s.isFile()) {
-              const rel = path.relative(root, full).replace(/\\/g, '/');
-              const h = crypto.createHash('sha1').update(fs.readFileSync(full)).digest('hex');
-              targetMap.set(rel, h);
+              map.set(path.relative(root, full).replace(/\\/g, '/'), crypto.createHash('sha1').update(fs.readFileSync(full)).digest('hex'));
             }
           }
         };
         walk(root);
+        return map;
       };
-      hashFiles(baseDep.artifactPath, snapFiles);
-      hashFiles(project.localPath, curFiles);
-
-      for (const [f, h] of curFiles) {
-        if (!snapFiles.has(f)) addedFiles.push(f);
-        else if (snapFiles.get(f) !== h) modifiedFiles.push(f);
+      const snap = hashFiles(baseRelease.artifactPath);
+      const cur = hashFiles(project.localPath);
+      for (const [f, h] of cur) {
+        if (!snap.has(f)) addedFiles.push(f);
+        else if (snap.get(f) !== h) modifiedFiles.push(f);
       }
-      for (const f of snapFiles.keys()) {
-        if (!curFiles.has(f)) deletedFiles.push(f);
+      for (const f of snap.keys()) {
+        if (!cur.has(f)) deletedFiles.push(f);
       }
     }
 
@@ -234,10 +312,9 @@ export class DeploymentEngine {
     const apiChanges = allChanged.filter((f) => /(route|api|controller|server|endpoint)/i.test(f));
     const migrationChanges = allChanged.filter((f) => /migration|schema\.sql/i.test(f));
 
-    // Dependency diff when package.json changed vs base snapshot
     const depChanges = { added: [] as string[], removed: [] as string[], updated: [] as string[] };
     const curPkgPath = path.join(project.localPath, 'package.json');
-    const basePkgPath = baseDep ? path.join(baseDep.artifactPath, 'package.json') : null;
+    const basePkgPath = baseRelease ? path.join(baseRelease.artifactPath, 'package.json') : null;
     if (fs.existsSync(curPkgPath) && basePkgPath && fs.existsSync(basePkgPath)) {
       try {
         const curPkg = JSON.parse(fs.readFileSync(curPkgPath, 'utf8'));
@@ -258,8 +335,8 @@ export class DeploymentEngine {
 
     return {
       projectId,
-      baseDeploymentId: baseDep?.id ?? null,
-      baseCommit: baseDep?.gitCommit ?? null,
+      baseReleaseId: baseRelease?.id ?? null,
+      baseCommit: baseRelease?.gitCommit ?? null,
       currentCommit: project.gitCommit ?? null,
       gitBranch: project.gitBranch ?? null,
       addedFiles,
@@ -274,14 +351,11 @@ export class DeploymentEngine {
     };
   }
 
-  /**
-   * Explicit-request-only code diff (never dumped automatically into dashboard or reports).
-   */
   public async getExplicitGitDiff(projectId: string, filePath?: string): Promise<string> {
-    const project = this.projects.getProject(projectId);
+    const project = await this.projects.getProject(projectId);
     if (!project) throw new Error(`Project not found: ${projectId}`);
     if (!project.isGitRepo) return 'Git diff is unavailable because this folder is not a Git repository.';
-    const args = ['diff', '--unified=3'];
+    const args = ['-c', 'core.hooksPath=NUL', 'diff', '--unified=3'];
     if (filePath) {
       this.security.resolveSafeProjectPath(project.localPath, filePath);
       args.push('--', filePath);
@@ -296,18 +370,18 @@ export class DeploymentEngine {
     return this.security.maskSecrets(res.stdout || 'No unstaged working-tree diff.');
   }
 
-  public async compareDeployments(fromId: string, toId: string): Promise<{
-    from: DeploymentRecord;
-    to: DeploymentRecord;
+  public async compareReleases(fromReleaseId: string, toReleaseId: string): Promise<{
+    from: ReleaseRecord;
+    to: ReleaseRecord;
     addedFiles: string[];
     modifiedFiles: string[];
     deletedFiles: string[];
     configChanged: boolean;
     migrationChanged: boolean;
   }> {
-    const from = this.getDeployment(fromId);
-    const to = this.getDeployment(toId);
-    if (!from || !to) throw new Error('Both deployment IDs must exist to compare.');
+    const from = await this.getRelease(fromReleaseId);
+    const to = await this.getRelease(toReleaseId);
+    if (!from || !to) throw new Error('Both release IDs must exist to compare.');
 
     const addedFiles: string[] = [];
     const modifiedFiles: string[] = [];
@@ -318,7 +392,7 @@ export class DeploymentEngine {
         const map = new Map<string, string>();
         const walk = (dir: string) => {
           for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (e.name === 'node_modules' || e.name === '.git' || e.name === 'deploy-runtime.sqlite') continue;
+            if (e.name === 'node_modules' || e.name === '.git' || e.name === 'vibeci-manifest.json') continue;
             const full = path.join(dir, e.name);
             const st = fs.lstatSync(full);
             if (st.isSymbolicLink()) continue;
@@ -357,9 +431,9 @@ export class DeploymentEngine {
     const project = await this.projects.reanalyseProject(projectId);
     const changes = await this.computeChanges(projectId);
     const previewHealth = await this.previews.inspectPreview(projectId);
-    const latestRun = this.pipelines.listRuns(projectId, 1)[0] ?? null;
-    const openIssues = this.diagnostics.listIssues(projectId, true);
-    const memory = this.getDeploymentMemory(projectId);
+    const latestRun = (await this.pipelines.listRuns(projectId, 1))[0] ?? null;
+    const openIssues = await this.diagnostics.listIssues(projectId, true, project.analysis?.frameworks ?? []);
+    const memory = await this.getDeploymentMemory(projectId);
 
     const buildStages = latestRun?.stages.filter((s) => s.stageType === 'build' || s.stageType === 'typecheck') ?? [];
     const testStages = latestRun?.stages.filter((s) => s.stageType === 'test') ?? [];
@@ -380,10 +454,13 @@ export class DeploymentEngine {
     if (!securityPassed) warnings.push('Security scan detected issues.');
     if (!previewHealth.running) warnings.push('Live preview is currently stopped; start preview to inspect runtime health.');
     if (changes.migrationChanges.length > 0) {
-      remainingRisks.push(`Database migrations changed (${changes.migrationChanges.join(', ')}). Rollback of DB schema requires separate manual approval.`);
+      remainingRisks.push(`Database migrations changed (${changes.migrationChanges.join(', ')}). DB rollback requires separate approval.`);
     }
     if (criticalIssues > 0) {
       remainingRisks.push(`${criticalIssues} critical open issue(s) remain unresolved.`);
+    }
+    if (project.executionMode === 'trusted_local' && !this.processManager.sandboxAvailable) {
+      remainingRisks.push('Running in Trusted Local Mode (no container sandbox installed on host).');
     }
 
     const productionReadiness: 'ready' | 'warning' | 'blocked' =
@@ -393,11 +470,12 @@ export class DeploymentEngine {
         ? 'warning'
         : 'ready';
 
-    const nextSeq = memory.history.length + 1;
+    const nextSeq = memory.attempts.length + 1;
     const resolvedVersion = version?.trim() || `v1.0.${nextSeq}`;
 
     return {
       projectId,
+      projectName: project.name,
       version: resolvedVersion,
       target: 'local-managed-process',
       changes,
@@ -413,20 +491,20 @@ export class DeploymentEngine {
         warnings,
       },
       plan: {
-        deploymentTarget: 'Local Managed Deployment (127.0.0.1)',
+        deploymentTarget: 'Local Managed Deployment (127.0.0.1 · restart-based promotion after candidate health check)',
         version: resolvedVersion,
         commitHash: project.gitCommit ?? 'unversioned-local',
-        artifactPathPreview: path.join(this.db.dataDir, 'artifacts', projectId, resolvedVersion),
-        envStatus: `${project.analysis?.envReferences.length ?? 0} referenced env var(s); config fingerprint ${this.security.computeConfigFingerprint(project.localPath)}`,
+        artifactPathPreview: path.join(this.repo.dataDir, 'artifacts', projectId, resolvedVersion),
+        envStatus: `${project.analysis?.envReferences.length ?? 0} referenced env var(s); .env files excluded from artifact; config fingerprint ${this.security.computeConfigFingerprint(project.localPath)}`,
         migrationPlan:
           changes.migrationChanges.length > 0
-            ? `Apply detected migration changes: ${changes.migrationChanges.join(', ')}`
+            ? `Detected migration changes: ${changes.migrationChanges.join(', ')}`
             : 'No new database migrations detected',
-        backupInfo: memory.lastSuccessfulDeployment
-          ? `Previous working snapshot preserved: ${memory.lastSuccessfulDeployment.version} (${memory.lastSuccessfulDeployment.id.slice(0, 8)})`
-          : 'Initial deployment — snapshot will be archived for future rollback',
-        rollbackPlan: memory.lastSuccessfulDeployment
-          ? `Instant artifact rollback available to ${memory.lastSuccessfulDeployment.version} (checksum ${memory.lastSuccessfulDeployment.artifactChecksum.slice(0, 12)}). DB rollback handled separately.`
+        backupInfo: memory.activeRelease
+          ? `Active release ${memory.activeRelease.version} stays live during candidate check and is preserved for rollback.`
+          : 'Initial deployment — snapshot will establish baseline rollback point.',
+        rollbackPlan: memory.activeRelease
+          ? `If candidate fails, ${memory.activeRelease.version} remains active untouched. Post-deploy rollback to ${memory.activeRelease.version} verified via SHA-256.`
           : 'First deployment establishes baseline rollback point.',
         estimatedImpact:
           changes.addedFiles.length + changes.modifiedFiles.length + changes.deletedFiles.length > 0
@@ -438,55 +516,95 @@ export class DeploymentEngine {
   }
 
   /**
-   * Executes a real local deployment ONLY when explicitly approved by the developer.
-   * Snapshots artifact, computes SHA-256 checksum, writes manifest, starts deployed app, verifies health,
-   * and persists both current and previous successful deployment memory in SQLite.
+   * Executes a real local deployment with candidate pre-activation health checks:
+   * 1. Stages immutable artifact excluding .env/secrets.
+   * 2. Verifies candidate on temporary loopback port BEFORE stopping the active release.
+   * 3. If candidate fails -> marks attempt 'failed' and leaves active release (e.g. V2) RUNNING and UNTOUCHED!
+   * 4. If candidate passes -> promotes to active deployment port, verifies again, and atomically records
+   *    active_release_id, last_successful_release_id, and previous_successful_release_id in SQLite!
    */
   public async executeLocalDeployment(params: {
     projectId: string;
     approvedByUser: boolean;
     version?: string;
     target?: string;
-  }): Promise<DeploymentRecord> {
-    this.permissions.requireExplicitApproval({
+  }): Promise<{ attempt: DeploymentAttemptRecord; release: ReleaseRecord | null; activeRelease: ReleaseRecord | null }> {
+    await this.permissions.requireExplicitApproval({
       action: 'deploy_local',
       actor: 'user',
       projectId: params.projectId,
       approvedByUser: params.approvedByUser,
-      details: `Local deployment for project ${params.projectId}`,
+      details: `Local deployment (${params.version ?? 'auto'}) for project ${params.projectId}`,
     });
 
     const project = await this.projects.reanalyseProject(params.projectId);
-    const analysis = project.analysis!;
-    const memory = this.getDeploymentMemory(project.id);
-    const previousSuccessful =
-      memory.history.find((d) => d.status === 'succeeded') ?? null;
+    this.permissions.validateExecutionMode(project.executionMode, this.processManager.sandboxAvailable);
 
-    const deploymentId = crypto.randomUUID();
-    const version = params.version?.trim() || `v1.0.${memory.history.length + 1}`;
+    const analysis = project.analysis!;
+    const memory = await this.getDeploymentMemory(project.id);
+    const previousActive = memory.activeRelease;
+    const prevLastSuccessful = memory.lastSuccessfulRelease;
+
+    const attemptId = crypto.randomUUID();
+    const version = params.version?.trim() || `v1.0.${memory.attempts.length + 1}`;
     const target = params.target || 'local-managed-process';
-    const deployedAt = new Date().toISOString();
-    const artifactDir = path.join(this.db.dataDir, 'artifacts', project.id, `${version}-${deploymentId.slice(0, 8)}`);
-    const latestRun = this.pipelines.listRuns(project.id, 1)[0] ?? null;
+    const createdAt = new Date().toISOString();
+    const artifactDir = path.join(this.repo.dataDir, 'artifacts', project.id, `${version}-${attemptId.slice(0, 8)}`);
+    const latestRun = (await this.pipelines.listRuns(project.id, 1))[0] ?? null;
     const configFingerprint = this.security.computeConfigFingerprint(project.localPath);
     const migrationVersion = analysis.migrations.length > 0 ? analysis.migrations[analysis.migrations.length - 1] : 'none';
     const secretFindings = this.security.scanProjectSecrets(project.localPath);
     const securitySummary =
-      secretFindings.length === 0
-        ? 'Clean: 0 exposed secrets'
-        : `Warning: ${secretFindings.length} secret finding(s)`;
+      secretFindings.length === 0 ? 'Clean: 0 exposed secrets' : `Warning: ${secretFindings.length} secret finding(s)`;
 
     const logs: string[] = [];
-    logs.push(`[${deployedAt}] Deployment ${deploymentId} (${version}) approved by developer.`);
-    logs.push(`Creating immutable deployment snapshot at ${artifactDir}...`);
+    logs.push(`[${createdAt}] Attempt ${attemptId} (${version}) explicitly approved by developer.`);
 
-    // 1. Snapshot verified project into artifacts directory
-    copyDirectoryRecursive(project.localPath, artifactDir);
+    // Record attempt immediately and set current_attempt_id WITHOUT altering active_release_id!
+    await this.repo.transaction([
+      {
+        sql: `INSERT INTO deployment_attempts (id, project_id, version, git_branch, git_commit, status, target,
+              pipeline_run_id, previous_active_release_id, security_summary, logs, created_at)
+              VALUES (?, ?, ?, ?, ?, 'staging', ?, ?, ?, ?, ?, ?)`,
+        params: [
+          attemptId,
+          project.id,
+          version,
+          project.gitBranch ?? null,
+          project.gitCommit ?? null,
+          target,
+          latestRun?.id ?? null,
+          previousActive?.id ?? null,
+          securitySummary,
+          this.security.maskSecrets(logs.join('\n')),
+          createdAt,
+        ],
+      },
+      {
+        sql: `INSERT INTO project_deployment_state (project_id, active_release_id, current_attempt_id,
+              last_successful_release_id, previous_successful_release_id, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?)
+              ON CONFLICT(project_id) DO UPDATE SET
+                current_attempt_id = excluded.current_attempt_id,
+                updated_at = excluded.updated_at`,
+        params: [
+          project.id,
+          previousActive?.id ?? null,
+          attemptId,
+          prevLastSuccessful?.id ?? null,
+          memory.previousSuccessfulRelease?.id ?? null,
+          createdAt,
+        ],
+      },
+    ]);
+
+    // Stage artifact excluding .env / secrets / local sqlite
+    copyArtifactDirectory(project.localPath, artifactDir);
     const checksum = computeDirectoryChecksum(artifactDir);
-    logs.push(`Artifact snapshot created. SHA-256: ${checksum}`);
+    logs.push(`Staged artifact snapshot at ${artifactDir} (.env & secret files excluded). SHA-256: ${checksum}`);
 
     const manifest = {
-      deploymentId,
+      attemptId,
       projectId: project.id,
       projectName: project.name,
       version,
@@ -496,64 +614,41 @@ export class DeploymentEngine {
       artifactChecksum: checksum,
       configFingerprint,
       migrationVersion,
-      previousSuccessfulDeploymentId: previousSuccessful?.id ?? null,
-      deployedAt,
+      previousActiveReleaseId: previousActive?.id ?? null,
+      createdAt,
     };
     fs.writeFileSync(path.join(artifactDir, 'vibeci-manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
 
-    // Insert deploying record first for crash-recovery durability
-    this.db.db
-      .prepare(
-        `INSERT INTO deployments (id, project_id, version, git_branch, git_commit, deployed_at,
-          artifact_path, artifact_checksum, target, status, previous_successful_deployment_id,
-          pipeline_run_id, security_summary, logs, config_fingerprint, migration_version,
-          rollback_available, is_current, health_status, manifest_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'deploying', ?, ?, ?, ?, ?, ?, 0, 0, 'unknown', ?)`
-      )
-      .run(
-        deploymentId,
-        project.id,
-        version,
-        project.gitBranch ?? null,
-        project.gitCommit ?? null,
-        deployedAt,
-        artifactDir,
-        checksum,
-        target,
-        previousSuccessful?.id ?? null,
-        latestRun?.id ?? null,
-        securitySummary,
-        this.security.maskSecrets(logs.join('\n')),
-        configFingerprint,
-        migrationVersion,
-        JSON.stringify(manifest)
-      );
+    await this.repo.run(
+      'UPDATE deployment_attempts SET status = ?, artifact_path = ?, artifact_checksum = ?, logs = ? WHERE id = ?',
+      ['health_check', artifactDir, checksum, this.security.maskSecrets(logs.join('\n')), attemptId]
+    );
 
-    // 2. Start deployed artifact locally if runnable and verify post-deployment health
     const startCmd =
       analysis.detectedCommands.find((c) => c.stageType === 'start_backend') ??
       analysis.detectedCommands.find((c) => c.stageType === 'start_frontend');
 
-    let deployPort: number | null = null;
-    let deployUrl: string | null = null;
-    let healthy = true;
+    let finalPort: number | null = null;
+    let finalUrl: string | null = null;
+    let finalPid: number | null = null;
 
     if (startCmd) {
-      await this.processManager.stopDaemon(`deploy-${project.id}`);
-      deployPort = await findFreePort(4800);
-      deployUrl = `http://127.0.0.1:${deployPort}`;
       const relCwd = path.relative(project.localPath, startCmd.cwd);
       const artifactCwd = relCwd ? path.join(artifactDir, relCwd) : artifactDir;
-      const runtimeDbPath = path.join(this.db.dataDir, 'artifacts', project.id, 'deploy-runtime.sqlite');
+      const runtimeDbPath = path.join(this.repo.dataDir, 'artifacts', project.id, 'deploy-runtime.sqlite');
 
-      logs.push(`Starting deployed artifact on ${deployUrl}...`);
-      const handle = this.processManager.startManagedProcess({
-        id: `deploy-${project.id}`,
+      // STEP A: Start candidate on a temporary port while active release stays live!
+      const candidatePort = await findFreePort(4950);
+      const candidateUrl = `http://127.0.0.1:${candidatePort}`;
+      logs.push(`Starting candidate ${version} on temporary port ${candidatePort} (active release remains untouched)...`);
+
+      const candidateHandle = this.processManager.startManagedProcess({
+        id: `deploy-candidate-${project.id}-${attemptId.slice(0, 8)}`,
         command: startCmd.command,
         args: startCmd.args,
         cwd: artifactCwd,
         env: {
-          PORT: String(deployPort),
+          PORT: String(candidatePort),
           HOST: '127.0.0.1',
           NODE_ENV: 'production',
           VIBECI_DEPLOYED_VERSION: version,
@@ -563,82 +658,195 @@ export class DeploymentEngine {
         },
       });
 
-      // Post-deployment health probe (up to 8s)
-      healthy = false;
-      const healthUrls = [`${deployUrl}/api/health`, `${deployUrl}/health`, deployUrl];
-      for (let attempt = 0; attempt < 16 && !healthy; attempt++) {
-        for (const u of healthUrls) {
-          try {
-            const r = await fetch(u, { signal: AbortSignal.timeout(700) });
-            if (r.status >= 200 && r.status < 400) {
-              healthy = true;
-              logs.push(`Post-deployment health check PASSED on ${u} (HTTP ${r.status}).`);
-              break;
-            }
-          } catch {
-            // retry
-          }
-        }
-        if (!healthy) await new Promise((r) => setTimeout(r, 500));
+      await this.repo.run('UPDATE deployment_attempts SET candidate_port = ?, pid = ? WHERE id = ?', [
+        candidatePort,
+        candidateHandle.pid || null,
+        attemptId,
+      ]);
+
+      const candidateHealth = await probeHealthUrls(candidateUrl, 12);
+      const candidateLogs = candidateHandle.logs.slice(-10).join(' | ');
+      await candidateHandle.stop();
+
+      if (!candidateHealth.ok) {
+        const errMsg = `Candidate ${version} failed pre-activation health check on ${candidateUrl}. Active release ${previousActive?.version ?? 'none'} preserved untouched.`;
+        logs.push(errMsg);
+        if (candidateLogs) logs.push(`Candidate output: ${candidateLogs}`);
+
+        await this.repo.run(
+          `UPDATE deployment_attempts SET status = 'failed', error_message = ?, logs = ?, completed_at = ? WHERE id = ?`,
+          [errMsg, this.security.maskSecrets(logs.join('\n')), new Date().toISOString(), attemptId]
+        );
+        await this.repo.insertAudit('user', 'deployment.failed', project.id, 'failed', errMsg);
+        const updatedMem = await this.getDeploymentMemory(project.id);
+        return {
+          attempt: (await this.getAttempt(attemptId))!,
+          release: null,
+          activeRelease: updatedMem.activeRelease,
+        };
       }
 
-      if (!healthy) {
-        logs.push(`Post-deployment health check FAILED. Process output: ${handle.logs.slice(-10).join(' | ')}`);
-        await handle.stop();
-      }
-    } else {
-      logs.push('Artifact snapshot verified (static/library project without runtime server process).');
-    }
+      logs.push(`Candidate pre-activation health check PASSED on ${candidateHealth.matchedUrl} (HTTP ${candidateHealth.status}).`);
 
-    const finalStatus: DeploymentStatus = healthy ? 'succeeded' : 'failed';
-    const healthStatus = healthy ? 'healthy' : 'unhealthy';
-
-    if (healthy) {
-      this.db.db.prepare('UPDATE deployments SET is_current = 0 WHERE project_id = ?').run(project.id);
-    }
-
-    this.db.db
-      .prepare(
-        `UPDATE deployments SET port = ?, deploy_url = ?, status = ?, logs = ?,
-         rollback_available = ?, is_current = ?, health_status = ? WHERE id = ?`
-      )
-      .run(
-        deployPort,
-        deployUrl,
-        finalStatus,
+      // STEP B: Promote verified candidate to the active local deployment port (restart-based activation)
+      await this.repo.run("UPDATE deployment_attempts SET status = 'activating', logs = ? WHERE id = ?", [
         this.security.maskSecrets(logs.join('\n')),
-        healthy ? 1 : 0,
-        healthy ? 1 : 0,
-        healthStatus,
-        deploymentId
-      );
+        attemptId,
+      ]);
 
-    this.db.insertAudit(
+      await this.processManager.stopDaemon(`deploy-${project.id}`);
+      const preferredPort = project.config?.deploymentPort ?? previousActive?.port ?? 4800;
+      finalPort = await findFreePort(preferredPort);
+      finalUrl = `http://127.0.0.1:${finalPort}`;
+      logs.push(`Activating ${version} on ${finalUrl}...`);
+
+      const activeHandle = this.processManager.startManagedProcess({
+        id: `deploy-${project.id}`,
+        command: startCmd.command,
+        args: startCmd.args,
+        cwd: artifactCwd,
+        env: {
+          PORT: String(finalPort),
+          HOST: '127.0.0.1',
+          NODE_ENV: 'production',
+          VIBECI_DEPLOYED_VERSION: version,
+          DATABASE_URL: `sqlite://${runtimeDbPath}`,
+          SQLITE_DB_PATH: runtimeDbPath,
+          DB_PATH: runtimeDbPath,
+        },
+      });
+      finalPid = activeHandle.pid || null;
+
+      const activeHealth = await probeHealthUrls(finalUrl, 12);
+      if (!activeHealth.ok) {
+        await activeHandle.stop();
+        const errMsg = `Activation health check failed for ${version} on ${finalUrl}.`;
+        logs.push(errMsg);
+        // Attempt automatic restart of previous active release so service is not left down
+        if (previousActive && fs.existsSync(previousActive.artifactPath)) {
+          const prevRelCwd = path.relative(project.localPath, startCmd.cwd);
+          const prevCwd = prevRelCwd ? path.join(previousActive.artifactPath, prevRelCwd) : previousActive.artifactPath;
+          const restoreHandle = this.processManager.startManagedProcess({
+            id: `deploy-${project.id}`,
+            command: startCmd.command,
+            args: startCmd.args,
+            cwd: prevCwd,
+            env: {
+              PORT: String(previousActive.port ?? finalPort),
+              HOST: '127.0.0.1',
+              NODE_ENV: 'production',
+              VIBECI_DEPLOYED_VERSION: previousActive.version,
+              DATABASE_URL: `sqlite://${runtimeDbPath}`,
+              SQLITE_DB_PATH: runtimeDbPath,
+              DB_PATH: runtimeDbPath,
+            },
+          });
+          await this.repo.run('UPDATE releases SET pid = ? WHERE id = ?', [restoreHandle.pid || null, previousActive.id]);
+          logs.push(`Recovered previous active release ${previousActive.version}.`);
+        }
+        await this.repo.run(
+          `UPDATE deployment_attempts SET status = 'failed', error_message = ?, logs = ?, completed_at = ? WHERE id = ?`,
+          [errMsg, this.security.maskSecrets(logs.join('\n')), new Date().toISOString(), attemptId]
+        );
+        await this.repo.insertAudit('user', 'deployment.failed', project.id, 'failed', errMsg);
+        const updatedMem = await this.getDeploymentMemory(project.id);
+        return {
+          attempt: (await this.getAttempt(attemptId))!,
+          release: null,
+          activeRelease: updatedMem.activeRelease,
+        };
+      }
+
+      logs.push(`Active release ${version} verified healthy on ${activeHealth.matchedUrl} (PID ${finalPid}).`);
+    } else {
+      logs.push('Static/library artifact snapshot verified (no runtime server process configured).');
+    }
+
+    // STEP C: Atomically persist immutable Release + update ProjectDeploymentState
+    const releaseId = crypto.randomUUID();
+    const completedAt = new Date().toISOString();
+    const nextPreviousSuccessfulId =
+      prevLastSuccessful && prevLastSuccessful.id !== releaseId
+        ? prevLastSuccessful.id
+        : memory.previousSuccessfulRelease?.id ?? null;
+
+    await this.repo.transaction([
+      {
+        sql: `INSERT INTO releases (id, project_id, attempt_id, version, git_branch, git_commit, created_at,
+              artifact_path, artifact_checksum, target, port, deploy_url, pid, config_fingerprint,
+              migration_version, rollback_available, health_status, manifest_json)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'healthy', ?)`,
+        params: [
+          releaseId,
+          project.id,
+          attemptId,
+          version,
+          project.gitBranch ?? null,
+          project.gitCommit ?? null,
+          completedAt,
+          artifactDir,
+          checksum,
+          target,
+          finalPort,
+          finalUrl,
+          finalPid,
+          configFingerprint,
+          migrationVersion,
+          JSON.stringify(manifest),
+        ],
+      },
+      {
+        sql: `UPDATE deployment_attempts SET status = 'succeeded', release_id = ?, pid = ?, logs = ?, completed_at = ? WHERE id = ?`,
+        params: [releaseId, finalPid, this.security.maskSecrets(logs.join('\n')), completedAt, attemptId],
+      },
+      {
+        sql: `INSERT INTO project_deployment_state (project_id, active_release_id, current_attempt_id,
+              last_successful_release_id, previous_successful_release_id, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?)
+              ON CONFLICT(project_id) DO UPDATE SET
+                active_release_id = excluded.active_release_id,
+                current_attempt_id = excluded.current_attempt_id,
+                last_successful_release_id = excluded.last_successful_release_id,
+                previous_successful_release_id = excluded.previous_successful_release_id,
+                updated_at = excluded.updated_at`,
+        params: [project.id, releaseId, attemptId, releaseId, nextPreviousSuccessfulId, completedAt],
+      },
+    ]);
+
+    if (previousActive && previousActive.id !== releaseId) {
+      await this.repo.run("UPDATE releases SET health_status = 'stopped' WHERE id = ?", [previousActive.id]);
+    }
+
+    await this.repo.insertAudit(
       'user',
-      'deployment.execute',
+      'deployment.succeeded',
       project.id,
-      healthy ? 'succeeded' : 'failed',
-      `Deployment ${version} (${deploymentId.slice(0, 8)}) ${finalStatus} on ${deployUrl ?? 'artifact-only'}`
+      'succeeded',
+      `Release ${version} (${releaseId.slice(0, 8)}) activated on ${finalUrl ?? 'artifact-only'} (previous=${nextPreviousSuccessfulId?.slice(0, 8) ?? 'none'})`
     );
 
-    return this.getDeployment(deploymentId)!;
+    const release = (await this.getRelease(releaseId))!;
+    const attempt = (await this.getAttempt(attemptId))!;
+    return { attempt, release, activeRelease: release };
   }
 
-  public async checkDeploymentHealth(deploymentId: string): Promise<{ healthy: boolean; status: number | null; url: string | null }> {
-    const dep = this.getDeployment(deploymentId);
-    if (!dep || !dep.deployUrl) return { healthy: false, status: null, url: null };
-    for (const u of [`${dep.deployUrl}/api/health`, dep.deployUrl]) {
+  public async checkReleaseHealth(releaseId: string): Promise<{ healthy: boolean; pidAlive: boolean; status: number | null; url: string | null }> {
+    const rel = await this.getRelease(releaseId);
+    if (!rel) return { healthy: false, pidAlive: false, status: null, url: null };
+    const pidAlive = isPidAlive(rel.pid);
+    if (!rel.deployUrl) return { healthy: false, pidAlive, status: null, url: null };
+    for (const u of [`${rel.deployUrl}/api/health`, `${rel.deployUrl}/health`, rel.deployUrl]) {
       try {
-        const res = await fetch(u, { signal: AbortSignal.timeout(2000) });
+        const res = await fetch(u, { signal: AbortSignal.timeout(1500) });
         if (res.status >= 200 && res.status < 400) {
-          this.db.db.prepare("UPDATE deployments SET health_status = 'healthy' WHERE id = ?").run(dep.id);
-          return { healthy: true, status: res.status, url: u };
+          await this.repo.run("UPDATE releases SET health_status = 'healthy' WHERE id = ?", [rel.id]);
+          return { healthy: true, pidAlive, status: res.status, url: u };
         }
       } catch {
         // try next
       }
     }
-    this.db.db.prepare("UPDATE deployments SET health_status = 'stopped' WHERE id = ?").run(dep.id);
-    return { healthy: false, status: null, url: dep.deployUrl };
+    await this.repo.run("UPDATE releases SET health_status = 'stopped' WHERE id = ?", [rel.id]);
+    return { healthy: false, pidAlive, status: null, url: rel.deployUrl };
   }
 }
