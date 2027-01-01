@@ -1,0 +1,33 @@
+# VibeCI Phase Zero — Engineering Audit & Correction Plan
+
+**Baseline Backup Commit:** `c0c77b4` (`Baseline VibeCI v1 before architectural corrections`)
+
+## 1. Module-by-Module Classification
+
+| Module | File(s) | Status | Specific Findings & Gaps |
+| :--- | :--- | :--- | :--- |
+| **Database Layer** | `server/src/db/database.ts` | **Partially Implemented** | Calls synchronous `node:sqlite` (`DatabaseSync`) directly on the HTTP/SSE event loop; core modules execute raw SQL via `db.db.prepare(...)`; missing `PRAGMA busy_timeout`, integrity check, backup, and separated `deployment_attempts` / `releases` / `project_deployment_state` / `permission_records` / `preview_sessions` / `project_configurations` tables. |
+| **Local API Router** | `server/src/api/router.ts` | **Partially Implemented** | Binds to `127.0.0.1` and checks `X-VibeCI-Token`, but lacks strict **`Host` header validation** (DNS rebinding defense) and explicit CSRF header check (`X-VibeCI-CSRF`) on state-changing routes. |
+| **Credential Vault** | `server/src/security/credentialStore.ts` | **Partially Implemented** | Uses AES-256-GCM with local file key, and still stores encrypted key column in `ai_configs` instead of isolating OS-level Windows DPAPI protection + keeping only credential references in SQLite. |
+| **Security & Permissions** | `securityEngine.ts`, `permissionManager.ts` | **Partially Implemented** | Canonical `realpath` boundary, symlink checks, and secret masking work, **but** no `execution_mode` distinction (`trusted_local` vs `isolated_sandbox`) and no `permission_records` persistence; must explicitly tell developers Windows child processes are NOT sandboxed. |
+| **Process Manager** | `server/src/core/processManager.ts` | **Working & Verified** | Uses `shell: false`, allowlisted executables, timeouts, and `taskkill /PID /T /F`. Needs process liveness/PID reconciliation helper (`isPidAlive`) and explicit orphan tracking for crash recovery. |
+| **Project Manager** | `server/src/core/projectManager.ts` | **Working & Verified** | Connects local & GitHub repos (`core.hooksPath=NUL`), extracts branch/commit. Should also disable Git filters/submodules on clone and persist project execution mode & config. |
+| **Project Analyser** | `server/src/core/projectAnalyser.ts` | **Partially Implemented** | Detects frameworks/routes/DBs well, but does not distinguish clearly between **First-Class Supported** (Node.js, TypeScript, React, Vite, Next.js, Express, SQLite) vs **Detected-Only / External** ecosystems. |
+| **Pipeline Engine** | `server/src/core/pipelineEngine.ts` | **Working & Verified** | Real command execution, SSE streaming, cancellation, secret masking. Needs migration to async repository adapter and explicit script approval awareness. |
+| **Preview Engine** | `server/src/core/previewEngine.ts` | **Partially Implemented** | Works great for SQLite apps, **but** does not enforce DB-specific isolation adapters (must mark PostgreSQL/MySQL/MongoDB/Redis as unconfigured/incomplete unless an explicit test DB or Docker is configured) and does not clean up temp preview SQLite files on stop or persist `preview_sessions`. |
+| **Diagnostics & AI** | `diagnosticEngine.ts`, `aiProvider.ts` | **Partially Implemented** | Structured issues & fix proposals work, **but** lacks per-issue structured One-Click AI Repair Prompt with framework + verification command, lacks distinguishing detected facts vs AI hypotheses, and lacks **safe patch backup & revert** after applying a fix. |
+| **Deployment Engine** | `server/src/core/deploymentEngine.ts` | **Broken for V3-failure preservation** | Uses a single `deployments` table and stops the running `deploy-<projectId>` process **before** verifying the candidate V3 health! If V3 fails, V2 is killed instead of staying active. Also copies `.env` files into snapshots unless explicitly excluded. |
+| **Rollback & Crash Recovery** | `rollbackManager.ts`, `database.ts` | **Partially Implemented** | Rollback verifies SHA-256 and requires DB acknowledgement, **but** crash recovery only marks DB rows interrupted without reconciling real OS PIDs, ports, and active release health. |
+| **MCP Server** | `server/src/mcp/mcpServer.ts` | **Partially Implemented** | Works over stdio, **but** should expose the clean read-only + action tool set, enforce input validation & rate limiting, log strictly to `stderr`, and route 100% through shared application services. |
+| **React Dashboard UI** | `ui/src/**/*.tsx` | **Implemented & Built** | Needs updates to display Execution Mode honesty, Active Release vs Current Attempt vs Last/Previous Successful Release, V3 failure safety, per-issue Copy AI Fix Prompt, Patch Revert, and DB Isolation status. |
+| **E2E Acceptance Tests** | `tests/e2e.test.ts` | **Working (13 tests)** | Must expand to all **20 acceptance tests**, including React/Express/SQLite fixture app, V1 → V2 → failed V3 (verifying V2 stays alive!) → rollback to V1, Windows process cleanup verification, DNS rebinding `Host` rejection, and unauthenticated/unauthorized rejection. |
+
+---
+
+## 2. Ordered Correction Plan
+1. **Isolated Worker-Thread SQLite Repository (`sqliteWorker.ts` + `repository.ts`)** with v2 schema (`projects`, `project_configurations`, `pipeline_runs`, `pipeline_stages`, `issues`, `fix_proposals`, `preview_sessions`, `deployment_attempts`, `releases`, `project_deployment_state`, `ai_provider_configs`, `audit_logs`, `permission_records`), WAL + busy_timeout + integrity checks + backups.
+2. **Security Hardening:** Windows DPAPI OS credential storage (stored outside SQLite; SQLite holds only credential references), strict `Host` header + `Origin` + `X-VibeCI-Token` + `X-VibeCI-CSRF` enforcement, `trusted_local` vs `isolated_sandbox` execution modes, and Node.js runtime version check on startup.
+3. **Analyser, Preview DB Adapters, Diagnostics & Patch Revert:** First-class support matrix for Node/TS/React/Vite/Next/Express/SQLite; honest external DB status for Postgres/MySQL/Mongo/Redis; preview temp DB cleanup; per-issue One-Click AI Repair Prompt; patch backup & safe revert.
+4. **Reliable Deployment State Machine & PID Crash Recovery:** Stage candidate artifact excluding `.env`/secrets → verify candidate on temporary port **before** stopping active V2 → atomic activation → if V3 fails, active V2 stays up and untouched! Full PID/port/checksum reconciliation on restart.
+5. **Shared-Service MCP Server & Dashboard Upgrades:** Scoped read-only + action MCP tools with rate limiting, strict stderr logging; updated dashboard showing full 4-slot deployment memory, execution mode, DB isolation, and patch revert.
+6. **Full 20-Test Automated E2E Verification Suite** against a real Express + React + SQLite fixture app.

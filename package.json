@@ -1,0 +1,28 @@
+{
+  "name": "vibeci",
+  "version": "1.0.0",
+  "description": "VibeCI — Local-First AI-Powered CI/CD Automation Platform for Vibe-Code Developers",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:server": "tsc -p server/tsconfig.json",
+    "build:ui": "npm --prefix ui run build",
+    "build": "npm run build:server && npm run build:ui",
+    "start": "node server/dist/index.js",
+    "dev:server": "tsx watch server/src/index.ts",
+    "dev:ui": "npm --prefix ui run dev",
+    "mcp": "node server/dist/mcp/mcpServer.js",
+    "test:core": "npm run build:server && tsx tests/e2e.test.ts",
+    "test:preview": "npm run build:server && tsx tests/safe-preview.e2e.test.ts",
+    "test:quality": "npm run build:server && tsx tests/quality-agent.e2e.test.ts",
+    "test": "npm run build:server && tsx tests/e2e.test.ts && tsx tests/safe-preview.e2e.test.ts && tsx tests/quality-agent.e2e.test.ts"
+  },
+  "dependencies": {
+    "playwright-core": "^1.66.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
