@@ -12,7 +12,9 @@
     "dev:server": "tsx watch server/src/index.ts",
     "dev:ui": "npm --prefix ui run dev",
     "mcp": "node server/dist/mcp/mcpServer.js",
-    "test": "npm run build:server && tsx tests/e2e.test.ts"
+    "test:core": "npm run build:server && tsx tests/e2e.test.ts",
+    "test:preview": "npm run build:server && tsx tests/safe-preview.e2e.test.ts",
+    "test": "npm run build:server && tsx tests/e2e.test.ts && tsx tests/safe-preview.e2e.test.ts"
   },
   "dependencies": {},
   "devDependencies": {

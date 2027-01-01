@@ -157,14 +157,155 @@ export interface DiagnosticIssue {
   createdAt: string;
 }
 
+export type PreviewLifecycleState =
+  | 'CREATED'
+  | 'ANALYSING'
+  | 'PROVISIONING'
+  | 'BLOCKED'
+  | 'READY'
+  | 'RUNNING'
+  | 'FAILED'
+  | 'INTERRUPTED'
+  | 'STOPPING'
+  | 'CLEANUP_REQUIRED'
+  | 'CLEANUP_FAILED'
+  | 'DESTROYED'
+  | 'RECOVERED';
+
+export interface PreviewExclusionReport {
+  includedCount: number;
+  excludedFiles: Array<{ path: string; reason: string }>;
+  suspectedSecrets: string[];
+  suspectedDbFiles: string[];
+  hardcodedProductionUrls: Array<{ file: string; line: number; match: string }>;
+  snapshotChecksum: string;
+}
+
+export interface PreviewRoutingManifest {
+  gatewayHost: string;
+  gatewayPort: number;
+  gatewayUrl: string;
+  backendPrefixes: string[];
+  frontendPort: number | null;
+  backendPort: number | null;
+  hostOnlyCookiesEnforced: boolean;
+}
+
+export interface PreviewServiceAdapterStatus {
+  service: 'payment' | 'email' | 'sms' | 'storage' | 'shipping' | 'webhooks' | 'analytics' | 'auth' | 'queue';
+  detected: boolean;
+  mode: 'sandbox' | 'local_capture' | 'temporary_local' | 'test_mode' | 'blocked' | 'not_used';
+  endpoint?: string | null;
+  capturedCount: number;
+  note: string;
+}
+
+export interface PreviewEnvironmentManifest {
+  sessionId: string;
+  projectId: string;
+  projectName: string;
+  sourceRevision: string;
+  executionMode: ExecutionMode;
+  workspaceDir: string;
+  storageDir: string;
+  gatewayPort: number | null;
+  gatewayUrl: string | null;
+  frontendPort: number | null;
+  backendPort: number | null;
+  sandboxPort: number | null;
+  database: {
+    detected: string[];
+    adapter: 'sqlite' | 'postgresql' | 'mysql' | 'mongodb' | 'redis' | 'none' | 'unsupported';
+    isolated: boolean;
+    isolatedDbPath: string | null;
+    migrationsApplied: string[];
+    note: string;
+  };
+  externalServices: PreviewServiceAdapterStatus[];
+  envKeysInjected: string[];
+  excludedProductionSecrets: boolean;
+  egressPolicy: 'sandbox_allowlist_enforced' | 'trusted_local_advisory';
+  allowedDestinations: string[];
+  cleanupPolicy: 'auto_destroy_on_stop' | 'preserve_diagnostic_snapshot';
+  createdAt: string;
+}
+
+export interface PreviewReadinessReport {
+  projectId: string;
+  readyToLaunch: boolean;
+  blockedReason: string | null;
+  executionMode: ExecutionMode;
+  sandboxAvailable: boolean;
+  databaseIsolation: {
+    status: 'isolated_ready' | 'not_configured' | 'no_database';
+    databases: string[];
+    adapter: string;
+    message: string;
+  };
+  externalServices: PreviewServiceAdapterStatus[];
+  warnings: string[];
+  safetyChecks: Array<{ check: string; status: 'pass' | 'warn' | 'block'; detail: string }>;
+}
+
+export interface PreviewCapturedEvent {
+  id: string;
+  type: 'payment' | 'email' | 'sms' | 'shipping' | 'webhook';
+  timestamp: string;
+  summary: string;
+  payload: Record<string, unknown>;
+}
+
+export interface PreviewDataInspectorSnapshot {
+  sessionId: string | null;
+  projectId: string;
+  active: boolean;
+  databaseType: string;
+  isolatedDbPath: string | null;
+  originalDatabaseUntouched: boolean;
+  tables: Array<{ name: string; rowCount: number; sampleRows: Array<Record<string, unknown>> }>;
+  capturedEvents: {
+    payments: PreviewCapturedEvent[];
+    emails: PreviewCapturedEvent[];
+    sms: PreviewCapturedEvent[];
+    shipments: PreviewCapturedEvent[];
+    webhooks: PreviewCapturedEvent[];
+  };
+  temporaryFilesCount: number;
+  safetySummary: {
+    realPaymentPerformed: false;
+    realEmailSent: false;
+    realSmsSent: false;
+    realShipmentCreated: false;
+    originalDatabaseProtected: boolean;
+  };
+}
+
+export interface PreviewCleanupResult {
+  sessionId: string;
+  processesStopped: boolean;
+  gatewayStopped: boolean;
+  sandboxStopped: boolean;
+  databaseRemoved: boolean;
+  workspaceRemoved: boolean;
+  storageRemoved: boolean;
+  cleanedAt: string;
+  summary: string;
+}
+
 export interface PreviewHealth {
   projectId: string;
+  sessionId?: string | null;
+  lifecycleState?: PreviewLifecycleState;
   running: boolean;
+  safetyBanner?: string;
   executionMode: ExecutionMode;
   sandboxAvailable: boolean;
   startedAt?: string | null;
+  previewUrl?: string | null;
   frontendUrl?: string | null;
   backendUrl?: string | null;
+  sandboxUrl?: string | null;
+  healthEndpoint?: string | null;
   backendPid?: number | null;
   frontendPid?: number | null;
   frontendStatus: 'up' | 'down' | 'not_configured';
@@ -172,8 +313,13 @@ export interface PreviewHealth {
   apiStatus: 'healthy' | 'degraded' | 'down' | 'unknown';
   databaseStatus: 'isolated_ready' | 'connected' | 'unconfigured_external' | 'error' | 'not_used';
   databaseNote: string;
+  migrationsApplied?: string[];
   processStatus: 'running' | 'crashed' | 'stopped';
   isolatedDbPath?: string | null;
+  workspaceDir?: string | null;
+  externalServices?: PreviewServiceAdapterStatus[];
+  manifest?: PreviewEnvironmentManifest | null;
+  cleanupStatus?: 'active' | 'cleaned' | 'pending' | 'none';
   checkedEndpoints: Array<{ url: string; status: number | null; ok: boolean; latencyMs: number; error?: string }>;
   runtimeErrors: Array<{ timestamp: string; source: 'frontend' | 'backend' | 'api' | 'database'; message: string }>;
   recentLogs: string[];

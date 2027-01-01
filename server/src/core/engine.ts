@@ -60,7 +60,14 @@ export class VibeCiEngine {
       this.projects,
       this.diagnostics
     );
-    this.previews = new PreviewEngine(this.repo, this.permissions, this.processManager, this.projects, this.diagnostics);
+    this.previews = new PreviewEngine(
+      this.repo,
+      this.security,
+      this.permissions,
+      this.processManager,
+      this.projects,
+      this.diagnostics
+    );
     this.ai = new AiIntegrationManager(
       this.repo,
       this.credentials,
@@ -132,38 +139,9 @@ export class VibeCiEngine {
       await this.repo.insertAudit('system', 'crash_recovery.pipeline', pid, 'succeeded', msg);
     }
 
-    // 2. Reconcile orphaned preview sessions using PID + creation-time identity verification!
-    const stalePreviews = await this.repo.all("SELECT * FROM preview_sessions WHERE status = 'running'");
-    for (const pv of stalePreviews) {
-      const id = String(pv.id);
-      const projId = String(pv.project_id);
-      const targets: Array<{ pid: number; creationTime: string | null }> = [
-        { pid: Number(pv.backend_pid || 0), creationTime: pv.backend_creation_time ? String(pv.backend_creation_time) : null },
-        { pid: Number(pv.frontend_pid || 0), creationTime: pv.frontend_creation_time ? String(pv.frontend_creation_time) : null },
-      ];
-      for (const t of targets) {
-        if (t.pid > 0) {
-          const check = verifyProcessIdentity(t.pid, t.creationTime, 'node');
-          if (check.matches) {
-            await killProcessTree(t.pid);
-          } else if (check.identity.alive) {
-            // Do NOT kill an unrelated recycled PID!
-            await this.repo.insertAudit('system', 'crash_recovery.skip_unrelated_pid', projId, 'allowed', check.reason);
-          }
-        }
-      }
-      if (pv.isolated_db_path && fs.existsSync(String(pv.isolated_db_path))) {
-        try {
-          fs.unlinkSync(String(pv.isolated_db_path));
-        } catch {
-          // ignore
-        }
-      }
-      await this.repo.run("UPDATE preview_sessions SET status = 'stopped', stopped_at = ? WHERE id = ?", [now, id]);
-      const msg = `Reconciled orphaned preview session ${id.slice(0, 8)}.`;
-      this.startupRecoverySummary.push(msg);
-      await this.repo.insertAudit('system', 'crash_recovery.preview', projId, 'succeeded', msg);
-    }
+    // 2. Reconcile preview sessions (resumes verified live Safe Preview sessions OR safely cleans abandoned ones!)
+    const previewNotices = await this.previews.recoverSessionsOnStartup();
+    this.startupRecoverySummary.push(...previewNotices);
 
     // 3. Reconcile incomplete deployment attempts (NEVER auto-retry!)
     const staleAttempts = await this.repo.all(

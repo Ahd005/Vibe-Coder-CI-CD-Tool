@@ -38,6 +38,51 @@ export interface ManagedProcessHandle {
  * Strips VibeCI's own internal auth/CSRF/secret environment variables so previewed or deployed
  * user applications NEVER inherit VibeCI management credentials.
  */
+/**
+ * Explicit allowlist of OS-level runtime variables required to spawn Node/npm on Windows/POSIX.
+ * NEVER spreads `process.env` into preview child processes so production DB URLs, Stripe keys,
+ * SMTP passwords, cloud tokens, or VibeCI auth secrets in the developer's shell can NEVER leak.
+ */
+const STRICT_PREVIEW_OS_ENV_ALLOWLIST = new Set([
+  'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'SYSTEMDRIVE',
+  'COMSPEC',
+  'WINDIR',
+  'TEMP',
+  'TMP',
+  'OS',
+  'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'COMMONPROGRAMFILES',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'USERPROFILE',
+  'HOME',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'LANG',
+  'LC_ALL',
+  'TZ',
+  'TERM',
+]);
+
+export function buildStrictPreviewEnv(previewVars: Record<string, string | undefined>): Record<string, string | undefined> {
+  const safeEnv: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (STRICT_PREVIEW_OS_ENV_ALLOWLIST.has(k.toUpperCase())) {
+      safeEnv[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(previewVars)) {
+    if (v !== undefined) safeEnv[k] = v;
+  }
+  return safeEnv;
+}
+
 function buildSanitizedChildEnv(extra?: Record<string, string | undefined>): Record<string, string | undefined> {
   const clean: Record<string, string | undefined> = {};
   for (const [k, v] of Object.entries(process.env)) {
@@ -281,6 +326,7 @@ export class ProcessManager {
     args: string[];
     cwd: string;
     env?: Record<string, string | undefined>;
+    strictPreviewEnv?: boolean;
     onLog?: (line: string, isError: boolean) => void;
     onExit?: (code: number | null) => void;
   }): ManagedProcessHandle {
@@ -291,7 +337,9 @@ export class ProcessManager {
     const { file, finalArgs } = resolveExecutable(options.command, options.args);
     const child = spawn(file, finalArgs, {
       cwd: options.cwd,
-      env: buildSanitizedChildEnv(options.env),
+      env: options.strictPreviewEnv
+        ? buildStrictPreviewEnv(options.env ?? {})
+        : buildSanitizedChildEnv(options.env),
       shell: false,
       windowsHide: true,
     });

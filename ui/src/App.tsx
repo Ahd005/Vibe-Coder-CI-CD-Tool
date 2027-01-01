@@ -157,7 +157,7 @@ export default function App() {
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'projects', label: 'Projects & Analysis', icon: FolderGit2 },
     { id: 'pipeline', label: 'Pipeline & Tests', icon: Activity },
-    { id: 'preview', label: 'Live Preview & DB', icon: Globe },
+    { id: 'preview', label: 'Safe Preview & Data', icon: Globe },
     { id: 'issues', label: 'Issues & Fix Prompts', icon: AlertTriangle, badge: summary?.openIssueCount || 0 },
     { id: 'ai', label: 'AI Assistant & MCP', icon: Bot },
     { id: 'deployments', label: 'Deploy Review', icon: Rocket },

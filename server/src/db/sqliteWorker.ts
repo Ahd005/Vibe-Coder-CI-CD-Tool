@@ -427,6 +427,22 @@ const MIGRATIONS: Array<{ version: number; description: string; up: () => void }
       addColumnIfMissing('permission_records', 'status', "TEXT NOT NULL DEFAULT 'approved'");
     },
   },
+  {
+    version: 4,
+    description: 'Safe Preview Environment metadata columns on preview_sessions (never stores app business data)',
+    up: () => {
+      addColumnIfMissing('preview_sessions', 'lifecycle_state', "TEXT NOT NULL DEFAULT 'STOPPED'");
+      addColumnIfMissing('preview_sessions', 'gateway_port', 'INTEGER');
+      addColumnIfMissing('preview_sessions', 'gateway_url', 'TEXT');
+      addColumnIfMissing('preview_sessions', 'sandbox_port', 'INTEGER');
+      addColumnIfMissing('preview_sessions', 'workspace_dir', 'TEXT');
+      addColumnIfMissing('preview_sessions', 'storage_dir', 'TEXT');
+      addColumnIfMissing('preview_sessions', 'db_adapter', "TEXT NOT NULL DEFAULT 'none'");
+      addColumnIfMissing('preview_sessions', 'db_isolation_verified', 'INTEGER NOT NULL DEFAULT 0');
+      addColumnIfMissing('preview_sessions', 'cleanup_status', "TEXT NOT NULL DEFAULT 'none'");
+      addColumnIfMissing('preview_sessions', 'manifest_json', "TEXT NOT NULL DEFAULT '{}'");
+    },
+  },
 ];
 
 function runMigrations(): { integrity: string; migratedVersions: number[]; backupPath: string | null } {

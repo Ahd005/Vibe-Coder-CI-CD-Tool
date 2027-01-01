@@ -313,17 +313,59 @@ export async function startLocalApiServer(options: {
             );
             return sendJson(res, 200, { run }, mask);
           }
+          if (sub === 'preview/readiness' && method === 'GET') {
+            const readiness = await engine.previews.getReadiness(projectId);
+            return sendJson(res, 200, { readiness }, mask);
+          }
           if (sub === 'preview/start' && method === 'POST') {
             const health = await engine.previews.startPreview(projectId);
             return sendJson(res, 200, { preview: health }, mask);
           }
+          if (sub === 'preview/restart' && method === 'POST') {
+            const health = await engine.previews.startPreview(projectId);
+            return sendJson(res, 200, { preview: health }, mask);
+          }
+          if (sub === 'preview/reset-data' && method === 'POST') {
+            const health = await engine.previews.resetTestData(projectId);
+            return sendJson(res, 200, { preview: health }, mask);
+          }
           if (sub === 'preview/stop' && method === 'POST') {
-            await engine.previews.stopPreview(projectId);
-            return sendJson(res, 200, { ok: true });
+            const cleanup = await engine.previews.stopPreview(projectId);
+            return sendJson(res, 200, { ok: true, cleanup }, mask);
           }
           if (sub === 'preview/health' && method === 'GET') {
             const health = await engine.previews.inspectPreview(projectId);
             return sendJson(res, 200, { preview: health }, mask);
+          }
+          if (sub === 'preview/inspector' && method === 'GET') {
+            const page = url.searchParams.get('page') ? Number(url.searchParams.get('page')) : undefined;
+            const pageSize = url.searchParams.get('pageSize') ? Number(url.searchParams.get('pageSize')) : undefined;
+            const search = url.searchParams.get('q') ?? undefined;
+            const inspector = await engine.previews.inspectPreviewData(projectId, { page, pageSize, search });
+            return sendJson(res, 200, { inspector }, mask);
+          }
+          if (sub === 'preview/simulate-webhook' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const result = await engine.previews.simulateInboundWebhook({
+              projectId,
+              webhookPath: String(body.webhookPath ?? '/webhooks/test'),
+              eventName: String(body.eventName ?? 'payment.succeeded'),
+              payload: (body.payload as Record<string, unknown>) ?? {},
+            });
+            return sendJson(res, 200, result, mask);
+          }
+          if (sub === 'preview/egress-check' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const p = await engine.projects.getProject(projectId);
+            const health = await engine.previews.inspectPreview(projectId);
+            const mode = (body.executionMode as never) || p?.executionMode || 'trusted_local';
+            const allowed = health.manifest?.allowedDestinations ?? ['127.0.0.1', 'localhost'];
+            const verdict = engine.previews.safetyGuard.validateEgressDestination({
+              targetUrl: String(body.targetUrl ?? ''),
+              allowedDestinations: allowed,
+              executionMode: mode,
+            });
+            return sendJson(res, 200, verdict, mask);
           }
           if (sub === 'issues' && method === 'GET') {
             const project = await engine.projects.getProject(projectId);

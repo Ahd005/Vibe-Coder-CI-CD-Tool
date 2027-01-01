@@ -168,16 +168,14 @@ export class ProjectAnalyser {
         }
 
         const isFrontend = localFrameworks.some((f) => ['React', 'Next.js', 'Vue', 'Angular', 'Svelte', 'Vite'].includes(f));
-        const isBackend =
-          localFrameworks.some((f) => ['Express', 'NestJS', 'Fastify'].includes(f)) ||
-          Boolean(pkg.main) ||
-          Boolean(scripts.start);
+        const isExplicitBackend = localFrameworks.some((f) => ['Express', 'NestJS', 'Fastify', 'Koa', 'Hono'].includes(f));
+        const isBackend = isExplicitBackend || Boolean(pkg.main) || (!isFrontend && Boolean(scripts.start));
 
         if (scripts.start) {
           detectedCommands.push({
             id: `start-${relDir}`,
             label: `${prefix}Start App`,
-            stageType: isFrontend && !isBackend ? 'start_frontend' : 'start_backend',
+            stageType: isFrontend && !isExplicitBackend && !pkg.main ? 'start_frontend' : 'start_backend',
             command: pm,
             args: ['run', 'start'],
             cwd: dirAbs,
