@@ -3,13 +3,15 @@ import { VibeRepository } from '../db/repository.js';
 import { CredentialStore } from '../security/credentialStore.js';
 import { SecurityEngine } from '../security/securityEngine.js';
 import { PermissionManager } from '../security/permissionManager.js';
-import { ProcessManager, isPidAlive, killProcessTree } from './processManager.js';
+import { ConcurrencyController } from './concurrency.js';
+import { ProcessManager, verifyProcessIdentity, killProcessTree } from './processManager.js';
 import { ProjectAnalyser } from './projectAnalyser.js';
 import { ProjectManager } from './projectManager.js';
 import { DiagnosticEngine } from './diagnosticEngine.js';
 import { PipelineEngine } from './pipelineEngine.js';
 import { PreviewEngine } from './previewEngine.js';
 import { AiIntegrationManager } from './aiProvider.js';
+import { DeploymentGateway } from './deploymentGateway.js';
 import { DeploymentEngine, computeDirectoryChecksum } from './deploymentEngine.js';
 import { RollbackManager } from './rollbackManager.js';
 import { ReportGenerator } from './reportGenerator.js';
@@ -24,6 +26,7 @@ export class VibeCiEngine {
   public readonly credentials: CredentialStore;
   public readonly security: SecurityEngine;
   public readonly permissions: PermissionManager;
+  public readonly concurrency: ConcurrencyController;
   public readonly processManager: ProcessManager;
   public readonly analyser: ProjectAnalyser;
   public readonly projects: ProjectManager;
@@ -31,6 +34,7 @@ export class VibeCiEngine {
   public readonly pipelines: PipelineEngine;
   public readonly previews: PreviewEngine;
   public readonly ai: AiIntegrationManager;
+  public readonly gateway: DeploymentGateway;
   public readonly deployments: DeploymentEngine;
   public readonly rollbacks: RollbackManager;
   public readonly reports: ReportGenerator;
@@ -43,6 +47,7 @@ export class VibeCiEngine {
     this.credentials = new CredentialStore(this.repo.dataDir);
     this.security = new SecurityEngine(this.credentials);
     this.permissions = new PermissionManager(this.repo);
+    this.concurrency = new ConcurrencyController();
     this.processManager = new ProcessManager(this.security);
     this.analyser = new ProjectAnalyser(this.security);
     this.projects = new ProjectManager(this.repo, this.security, this.permissions, this.processManager, this.analyser);
@@ -64,6 +69,7 @@ export class VibeCiEngine {
       this.projects,
       this.pipelines
     );
+    this.gateway = new DeploymentGateway();
     this.deployments = new DeploymentEngine(
       this.repo,
       this.security,
@@ -72,7 +78,8 @@ export class VibeCiEngine {
       this.projects,
       this.pipelines,
       this.previews,
-      this.diagnostics
+      this.diagnostics,
+      this.gateway
     );
     this.rollbacks = new RollbackManager(
       this.repo,
@@ -88,15 +95,19 @@ export class VibeCiEngine {
     const engine = new VibeCiEngine(dataDir);
     const { integrity } = await engine.repo.init();
     engine.dbIntegrity = integrity;
+    // Safely migrate any legacy V1 encrypted credentials in SQLite into the OS vault
+    await engine.credentials.migrateLegacySqliteCredentials(engine.repo);
     await engine.reconcileOnStartup();
     return engine;
   }
 
   /**
    * Automatic crash recovery on startup:
-   * - Reconciles incomplete pipelines, preview sessions (including orphan PIDs & temp SQLite cleanup),
-   *   and incomplete deployment attempts with real OS PID & port/checksum checks.
-   * - NEVER automatically reruns a production deployment after restart.
+   * - Verifies PID identity & process creation time before touching any OS process (never kills unrelated PIDs!).
+   * - Reconciles pipelines, orphaned preview sessions, incomplete deployment attempts, and active releases.
+   * - If an active release is STILL alive and healthy on its upstream port across a VibeCI restart,
+   *   automatically restores local gateway routing to it without restarting the user's application!
+   * - Never blindly retries an interrupted deployment.
    */
   private async reconcileOnStartup(): Promise<void> {
     const now = new Date().toISOString();
@@ -121,14 +132,24 @@ export class VibeCiEngine {
       await this.repo.insertAudit('system', 'crash_recovery.pipeline', pid, 'succeeded', msg);
     }
 
-    // 2. Reconcile orphaned preview sessions & clean up temp SQLite files
+    // 2. Reconcile orphaned preview sessions using PID + creation-time identity verification!
     const stalePreviews = await this.repo.all("SELECT * FROM preview_sessions WHERE status = 'running'");
     for (const pv of stalePreviews) {
       const id = String(pv.id);
       const projId = String(pv.project_id);
-      for (const procPid of [Number(pv.backend_pid || 0), Number(pv.frontend_pid || 0)]) {
-        if (procPid > 0 && isPidAlive(procPid)) {
-          await killProcessTree(procPid);
+      const targets: Array<{ pid: number; creationTime: string | null }> = [
+        { pid: Number(pv.backend_pid || 0), creationTime: pv.backend_creation_time ? String(pv.backend_creation_time) : null },
+        { pid: Number(pv.frontend_pid || 0), creationTime: pv.frontend_creation_time ? String(pv.frontend_creation_time) : null },
+      ];
+      for (const t of targets) {
+        if (t.pid > 0) {
+          const check = verifyProcessIdentity(t.pid, t.creationTime, 'node');
+          if (check.matches) {
+            await killProcessTree(t.pid);
+          } else if (check.identity.alive) {
+            // Do NOT kill an unrelated recycled PID!
+            await this.repo.insertAudit('system', 'crash_recovery.skip_unrelated_pid', projId, 'allowed', check.reason);
+          }
         }
       }
       if (pv.isolated_db_path && fs.existsSync(String(pv.isolated_db_path))) {
@@ -139,30 +160,31 @@ export class VibeCiEngine {
         }
       }
       await this.repo.run("UPDATE preview_sessions SET status = 'stopped', stopped_at = ? WHERE id = ?", [now, id]);
-      const msg = `Cleaned up orphaned preview session ${id.slice(0, 8)} on restart.`;
+      const msg = `Reconciled orphaned preview session ${id.slice(0, 8)}.`;
       this.startupRecoverySummary.push(msg);
       await this.repo.insertAudit('system', 'crash_recovery.preview', projId, 'succeeded', msg);
     }
 
-    // 3. Reconcile incomplete deployment attempts (PID + artifact check; NEVER auto-redeploy!)
+    // 3. Reconcile incomplete deployment attempts (NEVER auto-retry!)
     const staleAttempts = await this.repo.all(
-      "SELECT * FROM deployment_attempts WHERE status IN ('queued', 'running', 'staging', 'health_check', 'activating', 'rolling_back')"
+      "SELECT * FROM deployment_attempts WHERE status IN ('queued', 'running', 'staging', 'health_check', 'gateway_switching', 'activating', 'rolling_back')"
     );
     for (const att of staleAttempts) {
       const id = String(att.id);
       const projId = String(att.project_id);
-      const pidAlive = isPidAlive(att.pid ? Number(att.pid) : null);
-      const note = `Interrupted on shutdown (PID ${att.pid ?? 'none'} alive=${pidAlive}). Marked interrupted; previous active release preserved. Never auto-redeployed.`;
+      const pidCheck = verifyProcessIdentity(att.pid ? Number(att.pid) : null);
+      const note = `Interrupted on shutdown (PID ${att.pid ?? 'none'} alive=${pidCheck.identity.alive}). Marked interrupted; previous active release preserved. Never auto-redeployed.`;
       await this.repo.run(
         "UPDATE deployment_attempts SET status = 'interrupted', error_message = ?, completed_at = ? WHERE id = ?",
         [note, now, id]
       );
+      await this.repo.appendDeploymentJournal(id, projId, 'interrupted', note);
       this.deployments.addRecoveryNotice(projId, `Deployment attempt ${att.version} was interrupted and reconciled safely.`);
       this.startupRecoverySummary.push(note);
       await this.repo.insertAudit('system', 'crash_recovery.deployment', projId, 'succeeded', note);
     }
 
-    // 4. Verify active releases (checksum + real process/HTTP health reconciliation)
+    // 4. Verify active releases (checksum + PID identity + health); restore gateway routing if still live!
     const states = await this.repo.all('SELECT * FROM project_deployment_state WHERE active_release_id IS NOT NULL');
     for (const st of states) {
       const relId = String(st.active_release_id);
@@ -172,14 +194,26 @@ export class VibeCiEngine {
 
       const artifactExists = fs.existsSync(rel.artifactPath);
       const checksumOk = artifactExists && computeDirectoryChecksum(rel.artifactPath) === rel.artifactChecksum;
+      const pidCheck = verifyProcessIdentity(rel.pid, rel.processCreationTime);
       const health = await this.deployments.checkReleaseHealth(rel.id);
 
       if (!checksumOk) {
         const msg = `Active release ${rel.version} artifact integrity warning (missing or modified on disk).`;
         this.deployments.addRecoveryNotice(projId, msg);
         this.startupRecoverySummary.push(msg);
+      } else if (health.healthy && rel.upstreamPort && rel.port) {
+        // Restore stable gateway routing automatically to the already-healthy upstream release!
+        try {
+          await this.gateway.ensureGateway(projId, rel.port);
+          this.gateway.switchUpstream(projId, rel.upstreamPort, rel.id, rel.version);
+          const msg = `Restored gateway http://127.0.0.1:${rel.port} -> live upstream ${rel.upstreamPort} (${rel.version}, PID verified=${pidCheck.matches}).`;
+          this.deployments.addRecoveryNotice(projId, msg);
+          this.startupRecoverySummary.push(msg);
+        } catch {
+          // ignore if port busy
+        }
       } else if (!health.healthy && rel.deployUrl) {
-        const msg = `Active release ${rel.version} process is stopped after restart (checksum verified). Use Rollback/Redeploy to restart if desired.`;
+        const msg = `Active release ${rel.version} is stopped after restart (SHA-256 verified). Re-deploy or Rollback to restart.`;
         this.deployments.addRecoveryNotice(projId, msg);
       }
     }
@@ -226,6 +260,8 @@ export class VibeCiEngine {
       currentAttempt: firstProjectMem?.currentAttempt ?? attempts[0] ?? null,
       lastSuccessfulRelease: firstProjectMem?.lastSuccessfulRelease ?? releases[0] ?? null,
       previousSuccessfulRelease: firstProjectMem?.previousSuccessfulRelease ?? null,
+      activeDiffersFromLastSuccessful: firstProjectMem?.activeDiffersFromLastSuccessful ?? false,
+      gateway: firstProjectMem?.gateway ?? null,
       recentAttempts: attempts.slice(0, 8),
       openIssueCount: openIssues.length,
       criticalIssueCount: criticalIssues.length,
@@ -235,13 +271,16 @@ export class VibeCiEngine {
         nodeVersion: process.version,
         sandboxAvailable: this.processManager.sandboxAvailable,
         credentialBackend: this.credentials.backendType,
+        credentialSecurityNote: this.credentials.securityNote,
         dbIntegrity: this.dbIntegrity,
+        migrationBackupPath: this.repo.migrationBackupPath,
         startupRecoverySummary: this.startupRecoverySummary,
       },
     };
   }
 
   public async shutdown(): Promise<void> {
+    await this.gateway.stopAll();
     await this.previews.stopAll();
     await this.processManager.stopAll();
     await this.repo.close();

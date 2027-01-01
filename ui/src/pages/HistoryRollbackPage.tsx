@@ -77,6 +77,25 @@ export function HistoryRollbackPage({
         </div>
       ) : null}
 
+      {(memory as any).activeDiffersFromLastSuccessful && (
+        <div className="banner banner-warn">
+          <strong>Rollback Active:</strong> Your live <strong>Active Release ({memory.activeRelease?.version})</strong> intentionally differs from the most recently deployed <strong>Last Successful Release ({memory.lastSuccessfulRelease?.version})</strong>. Historical deployment records are preserved intact.
+        </div>
+      )}
+
+      {(memory as any).gateway && (
+        <div className="card">
+          <div className="row">
+            <strong>Stable Local Gateway</strong>
+            {statusPill((memory as any).gateway.listening ? 'running' : 'stopped')}
+            <span className="mono">
+              {(memory as any).gateway.gatewayUrl || 'Allocated on first deployment'} → upstream port{' '}
+              {(memory as any).gateway.activeUpstreamPort ?? 'none'} ({(memory as any).gateway.activeReleaseVersion ?? 'idle'})
+            </span>
+          </div>
+        </div>
+      )}
+
       <div className="grid-4">
         <div className="card">
           <span className="muted" style={{ fontSize: 11 }}>CURRENT ATTEMPT</span>

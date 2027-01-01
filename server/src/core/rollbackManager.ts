@@ -7,7 +7,7 @@ import type { PermissionManager } from '../security/permissionManager.js';
 import type { ProcessManager } from './processManager.js';
 import { findFreePort } from './processManager.js';
 import type { ProjectManager } from './projectManager.js';
-import { DeploymentEngine, computeDirectoryChecksum } from './deploymentEngine.js';
+import { DeploymentEngine, computeDirectoryChecksum, probeHealthUrls } from './deploymentEngine.js';
 
 export class RollbackManager {
   constructor(
@@ -19,8 +19,13 @@ export class RollbackManager {
   ) {}
 
   /**
-   * Safely rolls back the active release to a checksum-verified previous release snapshot.
-   * Preserves all attempt & release history and strictly separates database migration rollback.
+   * Gateway-backed safe artifact rollback:
+   * 1. Verifies target release's immutable SHA-256 artifact checksum.
+   * 2. Starts target release on its own upstream port while current active release remains running.
+   * 3. Verifies target directly, switches gateway to target, verifies THROUGH THE GATEWAY URL.
+   * 4. Updates ONLY `active_release_id` & `current_attempt_id` — NEVER deletes or rewrites historical
+   *    `last_successful_release_id` / `previous_successful_release_id` or past release records!
+   * 5. Stops old active upstream process only after target is verified live through the gateway.
    */
   public async rollbackToRelease(params: {
     projectId: string;
@@ -54,7 +59,10 @@ export class RollbackManager {
       actor: 'user',
       projectId: project.id,
       approvedByUser: params.approvedByUser,
+      executionMode: project.executionMode,
+      workingDir: project.localPath,
       details: `Roll back ${project.name} to verified release ${target.version} (${target.id.slice(0, 8)})`,
+      scope: 'once',
     });
 
     if (!params.acknowledgeDatabaseNotRolledBack) {
@@ -63,7 +71,7 @@ export class RollbackManager {
       );
     }
 
-    // 1. Verify immutable SHA-256 artifact checksum before restoring
+    // 1. Verify immutable SHA-256 artifact integrity before restoring
     const actualChecksum = computeDirectoryChecksum(target.artifactPath);
     if (actualChecksum !== target.artifactChecksum) {
       await this.repo.insertAudit(
@@ -81,7 +89,7 @@ export class RollbackManager {
     await this.repo.run(
       `INSERT INTO deployment_attempts (id, project_id, release_id, version, git_branch, git_commit, status, target,
         previous_active_release_id, artifact_path, artifact_checksum, security_summary, logs, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'rolling_back', ?, ?, ?, ?, 'Checksum verified', ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, 'rolling_back', ?, ?, ?, ?, 'SHA-256 verified', ?, ?)`,
       [
         rollbackAttemptId,
         project.id,
@@ -97,33 +105,46 @@ export class RollbackManager {
         now,
       ]
     );
+    await this.repo.appendDeploymentJournal(
+      rollbackAttemptId,
+      project.id,
+      'rolling_back',
+      `Verified SHA-256 for ${target.version}; starting rollback upstream`
+    );
 
-    // 2. Start verified previous artifact and confirm health BEFORE mutating active_release_id
     const analysis = project.analysis ?? (await this.projects.reanalyseProject(project.id)).analysis!;
     const startCmd =
       analysis.detectedCommands.find((c) => c.stageType === 'start_backend') ??
       analysis.detectedCommands.find((c) => c.stageType === 'start_frontend');
 
-    let deployPort = target.port ?? (await findFreePort(4800));
-    let deployUrl = `http://127.0.0.1:${deployPort}`;
+    let gatewayPort = project.config?.deploymentPort ?? target.port ?? 4800;
+    let gatewayUrl = `http://127.0.0.1:${gatewayPort}`;
+    let upstreamPort: number | null = target.upstreamPort ?? null;
     let pid: number | null = null;
+    let creationTime: string | null = null;
     let healthy = true;
 
     if (startCmd) {
-      await this.processManager.stopDaemon(`deploy-${project.id}`);
-      deployPort = await findFreePort(project.config?.deploymentPort ?? target.port ?? 4800);
-      deployUrl = `http://127.0.0.1:${deployPort}`;
+      const gw = await this.deployments.gateway.ensureGateway(project.id, gatewayPort);
+      gatewayPort = gw.gatewayPort;
+      gatewayUrl = `http://127.0.0.1:${gatewayPort}`;
+
+      const avoid = new Set<number>([gatewayPort]);
+      if (memory.activeRelease?.upstreamPort) avoid.add(memory.activeRelease.upstreamPort);
+      upstreamPort = await findFreePort(5100, avoid);
+      const directUrl = `http://127.0.0.1:${upstreamPort}`;
+
       const relCwd = path.relative(project.localPath, startCmd.cwd);
       const artifactCwd = relCwd ? path.join(target.artifactPath, relCwd) : target.artifactPath;
       const runtimeDbPath = path.join(this.repo.dataDir, 'artifacts', project.id, 'deploy-runtime.sqlite');
 
       const handle = this.processManager.startManagedProcess({
-        id: `deploy-${project.id}`,
+        id: `release-${project.id}-${target.id}`,
         command: startCmd.command,
         args: startCmd.args,
         cwd: artifactCwd,
         env: {
-          PORT: String(deployPort),
+          PORT: String(upstreamPort),
           HOST: '127.0.0.1',
           NODE_ENV: 'production',
           VIBECI_DEPLOYED_VERSION: target.version,
@@ -134,43 +155,49 @@ export class RollbackManager {
         },
       });
       pid = handle.pid || null;
+      creationTime = handle.creationTime;
 
-      healthy = false;
-      for (let i = 0; i < 16 && !healthy; i++) {
-        for (const u of [`${deployUrl}/api/health`, `${deployUrl}/health`, deployUrl]) {
-          try {
-            const res = await fetch(u, { signal: AbortSignal.timeout(700) });
-            if (res.status >= 200 && res.status < 400) {
-              healthy = true;
-              break;
-            }
-          } catch {
-            // retry
-          }
-        }
-        if (!healthy) await new Promise((r) => setTimeout(r, 450));
+      const directHealth = await probeHealthUrls(directUrl, 12);
+      if (!directHealth.ok) {
+        await handle.stop();
+        await this.repo.run(
+          "UPDATE deployment_attempts SET status = 'failed', error_message = 'Rollback target failed direct health check', completed_at = ? WHERE id = ?",
+          [new Date().toISOString(), rollbackAttemptId]
+        );
+        throw new Error(`Rollback aborted: ${target.version} failed direct health check. Previous active release remains live.`);
+      }
+
+      const prevUpstream = gw.activeUpstreamPort;
+      const prevRelId = gw.activeReleaseId;
+      const prevRelVer = gw.activeReleaseVersion;
+
+      this.deployments.gateway.switchUpstream(project.id, upstreamPort, target.id, target.version);
+      const gwHealth = await probeHealthUrls(gatewayUrl, 8);
+      healthy = gwHealth.ok;
+
+      if (!healthy) {
+        this.deployments.gateway.switchUpstream(project.id, prevUpstream, prevRelId, prevRelVer);
+        await handle.stop();
+        await this.repo.run(
+          "UPDATE deployment_attempts SET status = 'failed', error_message = 'Rollback target failed gateway verification', completed_at = ? WHERE id = ?",
+          [new Date().toISOString(), rollbackAttemptId]
+        );
+        throw new Error(`Rollback target ${target.version} failed gateway verification; routed back to ${prevRelVer ?? 'previous'}.`);
       }
     }
 
     const doneAt = new Date().toISOString();
-    if (!healthy) {
-      await this.repo.run(
-        "UPDATE deployment_attempts SET status = 'failed', error_message = 'Rollback target failed health check', completed_at = ? WHERE id = ?",
-        [doneAt, rollbackAttemptId]
-      );
-      throw new Error(`Rollback target ${target.version} started but failed post-rollback health verification.`);
-    }
-
-    // 3. Atomically update active_release_id & preserve complete history
     const txOps: Array<{ sql: string; params?: unknown[] }> = [
       {
-        sql: "UPDATE releases SET port = ?, deploy_url = ?, pid = ?, health_status = 'healthy' WHERE id = ?",
-        params: [deployPort, deployUrl, pid, target.id],
+        sql: `UPDATE releases SET port = ?, upstream_port = ?, deploy_url = ?, gateway_url = ?,
+              pid = ?, process_creation_time = ?, health_status = 'healthy' WHERE id = ?`,
+        params: [gatewayPort, upstreamPort, gatewayUrl, gatewayUrl, pid, creationTime, target.id],
       },
       {
-        sql: "UPDATE deployment_attempts SET status = 'rolled_back', pid = ?, completed_at = ? WHERE id = ?",
-        params: [pid, doneAt, rollbackAttemptId],
+        sql: "UPDATE deployment_attempts SET status = 'rolled_back', candidate_port = ?, pid = ?, completed_at = ? WHERE id = ?",
+        params: [upstreamPort, pid, doneAt, rollbackAttemptId],
       },
+      // Preserve last_successful_release_id & previous_successful_release_id intact; change ONLY active_release_id & current_attempt_id!
       {
         sql: `INSERT INTO project_deployment_state (project_id, active_release_id, current_attempt_id,
               last_successful_release_id, previous_successful_release_id, updated_at)
@@ -197,18 +224,28 @@ export class RollbackManager {
     }
     await this.repo.transaction(txOps);
 
+    if (memory.activeRelease && memory.activeRelease.id !== target.id) {
+      await this.processManager.stopDaemon(`release-${project.id}-${memory.activeRelease.id}`);
+    }
+
+    await this.repo.appendDeploymentJournal(
+      rollbackAttemptId,
+      project.id,
+      'rolled_back',
+      `Gateway switched to verified ${target.version} at ${gatewayUrl} (upstream ${upstreamPort ?? 'n/a'})`
+    );
     await this.repo.insertAudit(
       'user',
       'rollback.execute',
       project.id,
       'succeeded',
-      `Rolled back ${project.name} from ${memory.activeRelease?.version ?? 'none'} to ${target.version} on ${deployUrl} (PID ${pid})`
+      `Rolled back ${project.name} from ${memory.activeRelease?.version ?? 'none'} to ${target.version} via gateway ${gatewayUrl}`
     );
 
     return {
       restoredRelease: (await this.deployments.getRelease(target.id))!,
       databaseNotice:
-        'Application artifact rolled back safely with verified SHA-256 integrity. Database schema/data was NOT modified automatically; create a backup before running any down-migration.',
+        'Application artifact rolled back safely with verified SHA-256 integrity. Historical release records were preserved intact; Active Release now differs from Last Successful Release. Database schema/data was NOT modified automatically.',
       healthVerified: healthy,
     };
   }

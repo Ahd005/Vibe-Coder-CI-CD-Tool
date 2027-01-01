@@ -5,6 +5,7 @@ import type {
   DeploymentAttemptRecord,
   DeploymentAttemptStatus,
   DeploymentChangeSummary,
+  DeploymentJournalEntry,
   DeploymentReview,
   ProjectDeploymentMemory,
   ReleaseRecord,
@@ -18,15 +19,15 @@ import type { ProjectManager } from './projectManager.js';
 import type { PipelineEngine } from './pipelineEngine.js';
 import type { PreviewEngine } from './previewEngine.js';
 import type { DiagnosticEngine } from './diagnosticEngine.js';
+import type { DeploymentGateway } from './deploymentGateway.js';
 
-const COPY_SKIP_NAMES = new Set(['.git', '.vibeci', 'coverage', '.cache', '.DS_Store']);
+const EXCLUDED_DIRS = new Set(['.git', '.vibeci', 'coverage', '.cache', '.DS_Store', '.vscode', '.idea']);
 
 function shouldExcludeFromArtifact(entryName: string): boolean {
-  if (COPY_SKIP_NAMES.has(entryName)) return true;
-  // Strictly exclude .env secret files (keep .env.example template only)
+  if (EXCLUDED_DIRS.has(entryName)) return true;
   if (/^\.env(\..+)?$/i.test(entryName) && entryName.toLowerCase() !== '.env.example') return true;
-  // Exclude local dev sqlite files and private keys
-  if (/\.(sqlite|sqlite3|db|pem|key)$/i.test(entryName)) return true;
+  if (/\.(sqlite|sqlite3|db|pem|key|pfx|p12|crt|jks|bak)$/i.test(entryName)) return true;
+  if (/^(id_rsa|id_ed25519|credentials\.json|service-account.*\.json)$/i.test(entryName)) return true;
   return false;
 }
 
@@ -38,11 +39,8 @@ function copyArtifactDirectory(src: string, dest: string): void {
     const d = path.join(dest, entry.name);
     const stat = fs.lstatSync(s);
     if (stat.isSymbolicLink()) continue;
-    if (stat.isDirectory()) {
-      copyArtifactDirectory(s, d);
-    } else if (stat.isFile()) {
-      fs.copyFileSync(s, d);
-    }
+    if (stat.isDirectory()) copyArtifactDirectory(s, d);
+    else if (stat.isFile()) fs.copyFileSync(s, d);
   }
 }
 
@@ -76,7 +74,10 @@ export function computeDirectoryChecksum(dir: string): string {
   return hash.digest('hex');
 }
 
-async function probeHealthUrls(baseUrl: string, attempts = 14): Promise<{ ok: boolean; matchedUrl?: string; status?: number }> {
+export async function probeHealthUrls(
+  baseUrl: string,
+  attempts = 14
+): Promise<{ ok: boolean; matchedUrl?: string; status?: number }> {
   const urls = [`${baseUrl}/api/health`, `${baseUrl}/health`, baseUrl];
   for (let i = 0; i < attempts; i++) {
     for (const u of urls) {
@@ -89,7 +90,7 @@ async function probeHealthUrls(baseUrl: string, attempts = 14): Promise<{ ok: bo
         // retry
       }
     }
-    await new Promise((r) => setTimeout(r, 450));
+    await new Promise((r) => setTimeout(r, 400));
   }
   return { ok: false };
 }
@@ -105,7 +106,8 @@ export class DeploymentEngine {
     private readonly projects: ProjectManager,
     private readonly pipelines: PipelineEngine,
     private readonly previews: PreviewEngine,
-    private readonly diagnostics: DiagnosticEngine
+    private readonly diagnostics: DiagnosticEngine,
+    public readonly gateway: DeploymentGateway
   ) {}
 
   public addRecoveryNotice(projectId: string, msg: string): void {
@@ -127,8 +129,11 @@ export class DeploymentEngine {
       artifactChecksum: String(r.artifact_checksum),
       target: String(r.target),
       port: r.port != null ? Number(r.port) : null,
+      upstreamPort: r.upstream_port != null ? Number(r.upstream_port) : r.port != null ? Number(r.port) : null,
       deployUrl: r.deploy_url ? String(r.deploy_url) : null,
+      gatewayUrl: r.gateway_url ? String(r.gateway_url) : r.deploy_url ? String(r.deploy_url) : null,
       pid: r.pid != null ? Number(r.pid) : null,
+      processCreationTime: r.process_creation_time ? String(r.process_creation_time) : null,
       configFingerprint: String(r.config_fingerprint ?? ''),
       migrationVersion: String(r.migration_version ?? 'none'),
       rollbackAvailable: Boolean(r.rollback_available),
@@ -182,12 +187,23 @@ export class DeploymentEngine {
   }
 
   public async getDeploymentMemory(projectId: string): Promise<ProjectDeploymentMemory> {
-    const stateRow = await this.repo.get('SELECT * FROM project_deployment_state WHERE project_id = ?', [projectId]);
-    const releaseRows = await this.repo.all('SELECT * FROM releases WHERE project_id = ? ORDER BY created_at DESC', [projectId]);
-    const attemptRows = await this.repo.all('SELECT * FROM deployment_attempts WHERE project_id = ? ORDER BY created_at DESC', [projectId]);
+    const [stateRow, releaseRows, attemptRows, journalRows] = await Promise.all([
+      this.repo.get('SELECT * FROM project_deployment_state WHERE project_id = ?', [projectId]),
+      this.repo.all('SELECT * FROM releases WHERE project_id = ? ORDER BY created_at DESC', [projectId]),
+      this.repo.all('SELECT * FROM deployment_attempts WHERE project_id = ? ORDER BY created_at DESC', [projectId]),
+      this.repo.all('SELECT * FROM deployment_journal WHERE project_id = ? ORDER BY timestamp DESC LIMIT 40', [projectId]),
+    ]);
 
     const releases = releaseRows.map((r) => this.mapRelease(r));
     const attempts = attemptRows.map((r) => this.mapAttempt(r));
+    const journal: DeploymentJournalEntry[] = journalRows.map((j) => ({
+      id: String(j.id),
+      attemptId: String(j.attempt_id),
+      projectId: String(j.project_id),
+      state: String(j.state),
+      message: String(j.message),
+      timestamp: String(j.timestamp),
+    }));
 
     const activeRelease = stateRow?.active_release_id
       ? releases.find((r) => r.id === String(stateRow.active_release_id)) ?? null
@@ -213,9 +229,14 @@ export class DeploymentEngine {
       activeRelease,
       lastSuccessfulRelease,
       previousSuccessfulRelease,
+      activeDiffersFromLastSuccessful: Boolean(
+        activeRelease && lastSuccessfulRelease && activeRelease.id !== lastSuccessfulRelease.id
+      ),
       rollbackAvailable: Boolean(rollbackTarget && fs.existsSync(rollbackTarget.artifactPath)),
+      gateway: this.gateway.getStatus(projectId),
       releases,
       attempts,
+      journal,
       recoveryNotices: this.recoveryNotices.get(projectId) ?? [],
     };
   }
@@ -277,33 +298,6 @@ export class DeploymentEngine {
       });
       for (const l of logRes.stdout.split(/\r?\n/)) {
         if (l.trim()) commitLog.push(l.trim());
-      }
-    } else if (baseRelease && fs.existsSync(baseRelease.artifactPath)) {
-      const hashFiles = (root: string) => {
-        const map = new Map<string, string>();
-        const walk = (dir: string) => {
-          for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (shouldExcludeFromArtifact(e.name) || e.name === 'node_modules' || e.name === 'vibeci-manifest.json') continue;
-            const full = path.join(dir, e.name);
-            const s = fs.lstatSync(full);
-            if (s.isSymbolicLink()) continue;
-            if (s.isDirectory()) walk(full);
-            else if (s.isFile()) {
-              map.set(path.relative(root, full).replace(/\\/g, '/'), crypto.createHash('sha1').update(fs.readFileSync(full)).digest('hex'));
-            }
-          }
-        };
-        walk(root);
-        return map;
-      };
-      const snap = hashFiles(baseRelease.artifactPath);
-      const cur = hashFiles(project.localPath);
-      for (const [f, h] of cur) {
-        if (!snap.has(f)) addedFiles.push(f);
-        else if (snap.get(f) !== h) modifiedFiles.push(f);
-      }
-      for (const f of snap.keys()) {
-        if (!cur.has(f)) deletedFiles.push(f);
       }
     }
 
@@ -452,13 +446,19 @@ export class DeploymentEngine {
     if (!buildPassed) warnings.push('Latest build stage did not pass.');
     if (!testsPassed) warnings.push('Latest test suite did not pass.');
     if (!securityPassed) warnings.push('Security scan detected issues.');
-    if (!previewHealth.running) warnings.push('Live preview is currently stopped; start preview to inspect runtime health.');
+    if (!previewHealth.running) warnings.push('Live preview is stopped; start preview to verify runtime health.');
+
+    // Flag suspicious public frontend build-time env vars (e.g. VITE_API_SECRET / NEXT_PUBLIC_PRIVATE_KEY)
+    const suspiciousPublicEnv = (project.analysis?.envReferences ?? []).filter((e) =>
+      /^(VITE_|NEXT_PUBLIC_|REACT_APP_).*(SECRET|KEY|TOKEN|PASS)/i.test(e)
+    );
+    if (suspiciousPublicEnv.length > 0) {
+      remainingRisks.push(`Suspicious public frontend env var(s) detected: ${suspiciousPublicEnv.join(', ')} (risk of embedding secrets in client bundle).`);
+    }
     if (changes.migrationChanges.length > 0) {
       remainingRisks.push(`Database migrations changed (${changes.migrationChanges.join(', ')}). DB rollback requires separate approval.`);
     }
-    if (criticalIssues > 0) {
-      remainingRisks.push(`${criticalIssues} critical open issue(s) remain unresolved.`);
-    }
+    if (criticalIssues > 0) remainingRisks.push(`${criticalIssues} critical open issue(s) remain unresolved.`);
     if (project.executionMode === 'trusted_local' && !this.processManager.sandboxAvailable) {
       remainingRisks.push('Running in Trusted Local Mode (no container sandbox installed on host).');
     }
@@ -472,12 +472,13 @@ export class DeploymentEngine {
 
     const nextSeq = memory.attempts.length + 1;
     const resolvedVersion = version?.trim() || `v1.0.${nextSeq}`;
+    const gwInfo = memory.gateway.listening ? memory.gateway.gatewayUrl : `127.0.0.1:${project.config?.deploymentPort ?? '4800+'} (gateway)`;
 
     return {
       projectId,
       projectName: project.name,
       version: resolvedVersion,
-      target: 'local-managed-process',
+      target: 'local-gateway-release',
       changes,
       previewHealth,
       quality: {
@@ -491,20 +492,20 @@ export class DeploymentEngine {
         warnings,
       },
       plan: {
-        deploymentTarget: 'Local Managed Deployment (127.0.0.1 · restart-based promotion after candidate health check)',
+        deploymentTarget: `Local Stable Gateway (${gwInfo}) with release-specific upstream ports`,
         version: resolvedVersion,
         commitHash: project.gitCommit ?? 'unversioned-local',
         artifactPathPreview: path.join(this.repo.dataDir, 'artifacts', projectId, resolvedVersion),
-        envStatus: `${project.analysis?.envReferences.length ?? 0} referenced env var(s); .env files excluded from artifact; config fingerprint ${this.security.computeConfigFingerprint(project.localPath)}`,
+        envStatus: `${project.analysis?.envReferences.length ?? 0} referenced env var(s); .env/keys/DBs excluded from artifact; config fingerprint ${this.security.computeConfigFingerprint(project.localPath)}`,
         migrationPlan:
           changes.migrationChanges.length > 0
             ? `Detected migration changes: ${changes.migrationChanges.join(', ')}`
             : 'No new database migrations detected',
         backupInfo: memory.activeRelease
-          ? `Active release ${memory.activeRelease.version} stays live during candidate check and is preserved for rollback.`
-          : 'Initial deployment — snapshot will establish baseline rollback point.',
+          ? `Active release ${memory.activeRelease.version} stays running on upstream port ${memory.activeRelease.upstreamPort} throughout candidate & gateway verification.`
+          : 'Initial deployment establishes baseline release behind the stable local gateway.',
         rollbackPlan: memory.activeRelease
-          ? `If candidate fails, ${memory.activeRelease.version} remains active untouched. Post-deploy rollback to ${memory.activeRelease.version} verified via SHA-256.`
+          ? `If candidate fails pre- or post-switch, gateway routes immediately back to live ${memory.activeRelease.version}. Post-deploy rollback verified via SHA-256.`
           : 'First deployment establishes baseline rollback point.',
         estimatedImpact:
           changes.addedFiles.length + changes.modifiedFiles.length + changes.deletedFiles.length > 0
@@ -516,12 +517,15 @@ export class DeploymentEngine {
   }
 
   /**
-   * Executes a real local deployment with candidate pre-activation health checks:
-   * 1. Stages immutable artifact excluding .env/secrets.
-   * 2. Verifies candidate on temporary loopback port BEFORE stopping the active release.
-   * 3. If candidate fails -> marks attempt 'failed' and leaves active release (e.g. V2) RUNNING and UNTOUCHED!
-   * 4. If candidate passes -> promotes to active deployment port, verifies again, and atomically records
-   *    active_release_id, last_successful_release_id, and previous_successful_release_id in SQLite!
+   * Gateway-backed local deployment (V2-preserving!):
+   * 1. Stages immutable artifact (excluding .env, keys, local DBs, .git).
+   * 2. Ensures stable local gateway is listening on the project's deployment port.
+   * 3. Starts candidate (e.g. V3) on its OWN release-specific port while V2 stays running on V2's port!
+   * 4. Performs direct health check on candidate upstream port.
+   * 5. Switches gateway to candidate WITHOUT stopping V2, then verifies health THROUGH THE GATEWAY URL!
+   * 6. If direct OR gateway check fails -> immediately routes gateway back to V2, stops V3, marks V3 failed;
+   *    V2 stays alive and serving through the gateway completely uninterrupted!
+   * 7. Only after gateway verification succeeds -> atomically persists release & state, then stops old V2 process.
    */
   public async executeLocalDeployment(params: {
     projectId: string;
@@ -529,15 +533,18 @@ export class DeploymentEngine {
     version?: string;
     target?: string;
   }): Promise<{ attempt: DeploymentAttemptRecord; release: ReleaseRecord | null; activeRelease: ReleaseRecord | null }> {
+    const project = await this.projects.reanalyseProject(params.projectId);
     await this.permissions.requireExplicitApproval({
       action: 'deploy_local',
       actor: 'user',
-      projectId: params.projectId,
+      projectId: project.id,
       approvedByUser: params.approvedByUser,
-      details: `Local deployment (${params.version ?? 'auto'}) for project ${params.projectId}`,
+      executionMode: project.executionMode,
+      workingDir: project.localPath,
+      details: `Local gateway deployment (${params.version ?? 'auto'}) for ${project.name}`,
+      scope: 'once',
     });
 
-    const project = await this.projects.reanalyseProject(params.projectId);
     this.permissions.validateExecutionMode(project.executionMode, this.processManager.sandboxAvailable);
 
     const analysis = project.analysis!;
@@ -547,7 +554,7 @@ export class DeploymentEngine {
 
     const attemptId = crypto.randomUUID();
     const version = params.version?.trim() || `v1.0.${memory.attempts.length + 1}`;
-    const target = params.target || 'local-managed-process';
+    const target = params.target || 'local-gateway-release';
     const createdAt = new Date().toISOString();
     const artifactDir = path.join(this.repo.dataDir, 'artifacts', project.id, `${version}-${attemptId.slice(0, 8)}`);
     const latestRun = (await this.pipelines.listRuns(project.id, 1))[0] ?? null;
@@ -560,7 +567,6 @@ export class DeploymentEngine {
     const logs: string[] = [];
     logs.push(`[${createdAt}] Attempt ${attemptId} (${version}) explicitly approved by developer.`);
 
-    // Record attempt immediately and set current_attempt_id WITHOUT altering active_release_id!
     await this.repo.transaction([
       {
         sql: `INSERT INTO deployment_attempts (id, project_id, version, git_branch, git_commit, status, target,
@@ -597,11 +603,12 @@ export class DeploymentEngine {
         ],
       },
     ]);
+    await this.repo.appendDeploymentJournal(attemptId, project.id, 'staging', `Staging immutable artifact for ${version}`);
 
-    // Stage artifact excluding .env / secrets / local sqlite
+    // Stage artifact strictly excluding .env, private keys, local DBs, and .git
     copyArtifactDirectory(project.localPath, artifactDir);
     const checksum = computeDirectoryChecksum(artifactDir);
-    logs.push(`Staged artifact snapshot at ${artifactDir} (.env & secret files excluded). SHA-256: ${checksum}`);
+    logs.push(`Staged artifact at ${artifactDir} (.env/keys/DBs excluded). SHA-256: ${checksum}`);
 
     const manifest = {
       attemptId,
@@ -623,32 +630,47 @@ export class DeploymentEngine {
       'UPDATE deployment_attempts SET status = ?, artifact_path = ?, artifact_checksum = ?, logs = ? WHERE id = ?',
       ['health_check', artifactDir, checksum, this.security.maskSecrets(logs.join('\n')), attemptId]
     );
+    await this.repo.appendDeploymentJournal(attemptId, project.id, 'health_check', `Artifact verified (SHA-256 ${checksum.slice(0, 12)})`);
 
     const startCmd =
       analysis.detectedCommands.find((c) => c.stageType === 'start_backend') ??
       analysis.detectedCommands.find((c) => c.stageType === 'start_frontend');
 
-    let finalPort: number | null = null;
-    let finalUrl: string | null = null;
+    const releaseId = crypto.randomUUID();
+    let gatewayPort: number | null = null;
+    let gatewayUrl: string | null = null;
+    let upstreamPort: number | null = null;
     let finalPid: number | null = null;
+    let processCreationTime: string | null = null;
 
     if (startCmd) {
+      // Ensure stable project gateway is listening on dedicated deployment port
+      const gw = await this.gateway.ensureGateway(project.id, project.config?.deploymentPort ?? previousActive?.port ?? 4800);
+      gatewayPort = gw.gatewayPort;
+      gatewayUrl = `http://127.0.0.1:${gatewayPort}`;
+      if (!project.config?.deploymentPort) {
+        await this.projects.updateConfiguration(project.id, { deploymentPort: gatewayPort });
+      }
+
+      // Allocate a dedicated release-specific upstream port (never conflicts with gateway or active release!)
+      const avoid = new Set<number>([gatewayPort]);
+      if (previousActive?.upstreamPort) avoid.add(previousActive.upstreamPort);
+      upstreamPort = await findFreePort(5100, avoid);
+      const candidateDirectUrl = `http://127.0.0.1:${upstreamPort}`;
       const relCwd = path.relative(project.localPath, startCmd.cwd);
       const artifactCwd = relCwd ? path.join(artifactDir, relCwd) : artifactDir;
       const runtimeDbPath = path.join(this.repo.dataDir, 'artifacts', project.id, 'deploy-runtime.sqlite');
 
-      // STEP A: Start candidate on a temporary port while active release stays live!
-      const candidatePort = await findFreePort(4950);
-      const candidateUrl = `http://127.0.0.1:${candidatePort}`;
-      logs.push(`Starting candidate ${version} on temporary port ${candidatePort} (active release remains untouched)...`);
+      logs.push(`Starting candidate ${version} on release-specific upstream port ${upstreamPort} (gateway stays on ${gatewayPort}; active release ${previousActive?.version ?? 'none'} remains untouched)...`);
 
+      const candidateDaemonId = `release-${project.id}-${releaseId}`;
       const candidateHandle = this.processManager.startManagedProcess({
-        id: `deploy-candidate-${project.id}-${attemptId.slice(0, 8)}`,
+        id: candidateDaemonId,
         command: startCmd.command,
         args: startCmd.args,
         cwd: artifactCwd,
         env: {
-          PORT: String(candidatePort),
+          PORT: String(upstreamPort),
           HOST: '127.0.0.1',
           NODE_ENV: 'production',
           VIBECI_DEPLOYED_VERSION: version,
@@ -657,113 +679,84 @@ export class DeploymentEngine {
           DB_PATH: runtimeDbPath,
         },
       });
+      finalPid = candidateHandle.pid || null;
+      processCreationTime = candidateHandle.creationTime;
 
       await this.repo.run('UPDATE deployment_attempts SET candidate_port = ?, pid = ? WHERE id = ?', [
-        candidatePort,
-        candidateHandle.pid || null,
+        upstreamPort,
+        finalPid,
         attemptId,
       ]);
 
-      const candidateHealth = await probeHealthUrls(candidateUrl, 12);
-      const candidateLogs = candidateHandle.logs.slice(-10).join(' | ');
-      await candidateHandle.stop();
-
-      if (!candidateHealth.ok) {
-        const errMsg = `Candidate ${version} failed pre-activation health check on ${candidateUrl}. Active release ${previousActive?.version ?? 'none'} preserved untouched.`;
+      // 1. Direct candidate health check on upstream port
+      const directHealth = await probeHealthUrls(candidateDirectUrl, 12);
+      if (!directHealth.ok) {
+        const errMsg = `Candidate ${version} failed direct health check on ${candidateDirectUrl}. Active release ${previousActive?.version ?? 'none'} stays live on gateway ${gatewayUrl}.`;
         logs.push(errMsg);
-        if (candidateLogs) logs.push(`Candidate output: ${candidateLogs}`);
+        if (candidateHandle.logs.length) logs.push(`Candidate output: ${candidateHandle.logs.slice(-8).join(' | ')}`);
+        await candidateHandle.stop();
 
         await this.repo.run(
-          `UPDATE deployment_attempts SET status = 'failed', error_message = ?, logs = ?, completed_at = ? WHERE id = ?`,
+          "UPDATE deployment_attempts SET status = 'failed', error_message = ?, logs = ?, completed_at = ? WHERE id = ?",
           [errMsg, this.security.maskSecrets(logs.join('\n')), new Date().toISOString(), attemptId]
         );
+        await this.repo.appendDeploymentJournal(attemptId, project.id, 'failed', errMsg);
         await this.repo.insertAudit('user', 'deployment.failed', project.id, 'failed', errMsg);
         const updatedMem = await this.getDeploymentMemory(project.id);
-        return {
-          attempt: (await this.getAttempt(attemptId))!,
-          release: null,
-          activeRelease: updatedMem.activeRelease,
-        };
+        return { attempt: (await this.getAttempt(attemptId))!, release: null, activeRelease: updatedMem.activeRelease };
       }
 
-      logs.push(`Candidate pre-activation health check PASSED on ${candidateHealth.matchedUrl} (HTTP ${candidateHealth.status}).`);
+      logs.push(`Direct candidate check PASSED on ${directHealth.matchedUrl} (HTTP ${directHealth.status}).`);
 
-      // STEP B: Promote verified candidate to the active local deployment port (restart-based activation)
-      await this.repo.run("UPDATE deployment_attempts SET status = 'activating', logs = ? WHERE id = ?", [
+      // 2. Switch gateway upstream to candidate WITHOUT stopping previous active release!
+      const prevUpstreamPort = gw.activeUpstreamPort;
+      const prevRelId = gw.activeReleaseId;
+      const prevRelVer = gw.activeReleaseVersion;
+
+      await this.repo.run("UPDATE deployment_attempts SET status = 'gateway_switching', logs = ? WHERE id = ?", [
         this.security.maskSecrets(logs.join('\n')),
         attemptId,
       ]);
+      await this.repo.appendDeploymentJournal(
+        attemptId,
+        project.id,
+        'gateway_switching',
+        `Switching gateway ${gatewayUrl} -> upstream ${upstreamPort} (keeping previous ${prevRelVer ?? 'none'} alive)`
+      );
 
-      await this.processManager.stopDaemon(`deploy-${project.id}`);
-      const preferredPort = project.config?.deploymentPort ?? previousActive?.port ?? 4800;
-      finalPort = await findFreePort(preferredPort);
-      finalUrl = `http://127.0.0.1:${finalPort}`;
-      logs.push(`Activating ${version} on ${finalUrl}...`);
+      this.gateway.switchUpstream(project.id, upstreamPort, releaseId, version);
 
-      const activeHandle = this.processManager.startManagedProcess({
-        id: `deploy-${project.id}`,
-        command: startCmd.command,
-        args: startCmd.args,
-        cwd: artifactCwd,
-        env: {
-          PORT: String(finalPort),
-          HOST: '127.0.0.1',
-          NODE_ENV: 'production',
-          VIBECI_DEPLOYED_VERSION: version,
-          DATABASE_URL: `sqlite://${runtimeDbPath}`,
-          SQLITE_DB_PATH: runtimeDbPath,
-          DB_PATH: runtimeDbPath,
-        },
-      });
-      finalPid = activeHandle.pid || null;
-
-      const activeHealth = await probeHealthUrls(finalUrl, 12);
-      if (!activeHealth.ok) {
-        await activeHandle.stop();
-        const errMsg = `Activation health check failed for ${version} on ${finalUrl}.`;
+      // 3. Post-switch health verification THROUGH THE STABLE GATEWAY URL!
+      const gwHealth = await probeHealthUrls(gatewayUrl, 8);
+      if (!gwHealth.ok) {
+        // Immediately route gateway back to the still-running previous active release!
+        this.gateway.switchUpstream(project.id, prevUpstreamPort, prevRelId, prevRelVer);
+        const errMsg = `Candidate ${version} failed post-switch gateway verification on ${gatewayUrl}. Gateway immediately routed back to live ${prevRelVer ?? 'none'}.`;
         logs.push(errMsg);
-        // Attempt automatic restart of previous active release so service is not left down
-        if (previousActive && fs.existsSync(previousActive.artifactPath)) {
-          const prevRelCwd = path.relative(project.localPath, startCmd.cwd);
-          const prevCwd = prevRelCwd ? path.join(previousActive.artifactPath, prevRelCwd) : previousActive.artifactPath;
-          const restoreHandle = this.processManager.startManagedProcess({
-            id: `deploy-${project.id}`,
-            command: startCmd.command,
-            args: startCmd.args,
-            cwd: prevCwd,
-            env: {
-              PORT: String(previousActive.port ?? finalPort),
-              HOST: '127.0.0.1',
-              NODE_ENV: 'production',
-              VIBECI_DEPLOYED_VERSION: previousActive.version,
-              DATABASE_URL: `sqlite://${runtimeDbPath}`,
-              SQLITE_DB_PATH: runtimeDbPath,
-              DB_PATH: runtimeDbPath,
-            },
-          });
-          await this.repo.run('UPDATE releases SET pid = ? WHERE id = ?', [restoreHandle.pid || null, previousActive.id]);
-          logs.push(`Recovered previous active release ${previousActive.version}.`);
-        }
+        await candidateHandle.stop();
+
         await this.repo.run(
-          `UPDATE deployment_attempts SET status = 'failed', error_message = ?, logs = ?, completed_at = ? WHERE id = ?`,
+          "UPDATE deployment_attempts SET status = 'failed', error_message = ?, logs = ?, completed_at = ? WHERE id = ?",
           [errMsg, this.security.maskSecrets(logs.join('\n')), new Date().toISOString(), attemptId]
         );
+        await this.repo.appendDeploymentJournal(attemptId, project.id, 'failed', errMsg);
         await this.repo.insertAudit('user', 'deployment.failed', project.id, 'failed', errMsg);
         const updatedMem = await this.getDeploymentMemory(project.id);
-        return {
-          attempt: (await this.getAttempt(attemptId))!,
-          release: null,
-          activeRelease: updatedMem.activeRelease,
-        };
+        return { attempt: (await this.getAttempt(attemptId))!, release: null, activeRelease: updatedMem.activeRelease };
       }
 
-      logs.push(`Active release ${version} verified healthy on ${activeHealth.matchedUrl} (PID ${finalPid}).`);
+      logs.push(`Post-switch gateway verification PASSED on ${gwHealth.matchedUrl} (HTTP ${gwHealth.status}, PID ${finalPid}).`);
+      await this.repo.appendDeploymentJournal(
+        attemptId,
+        project.id,
+        'gateway_verified',
+        `Gateway verified ${version} on ${gatewayUrl} (upstream ${upstreamPort})`
+      );
     } else {
       logs.push('Static/library artifact snapshot verified (no runtime server process configured).');
     }
 
-    // STEP C: Atomically persist immutable Release + update ProjectDeploymentState
-    const releaseId = crypto.randomUUID();
+    // 4. Atomically record immutable Release + update ProjectDeploymentState
     const completedAt = new Date().toISOString();
     const nextPreviousSuccessfulId =
       prevLastSuccessful && prevLastSuccessful.id !== releaseId
@@ -773,9 +766,10 @@ export class DeploymentEngine {
     await this.repo.transaction([
       {
         sql: `INSERT INTO releases (id, project_id, attempt_id, version, git_branch, git_commit, created_at,
-              artifact_path, artifact_checksum, target, port, deploy_url, pid, config_fingerprint,
-              migration_version, rollback_available, health_status, manifest_json)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'healthy', ?)`,
+              artifact_path, artifact_checksum, target, port, upstream_port, deploy_url, gateway_url,
+              pid, process_creation_time, config_fingerprint, migration_version, rollback_available,
+              health_status, manifest_json)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'healthy', ?)`,
         params: [
           releaseId,
           project.id,
@@ -787,9 +781,12 @@ export class DeploymentEngine {
           artifactDir,
           checksum,
           target,
-          finalPort,
-          finalUrl,
+          gatewayPort,
+          upstreamPort,
+          gatewayUrl,
+          gatewayUrl,
           finalPid,
+          processCreationTime,
           configFingerprint,
           migrationVersion,
           JSON.stringify(manifest),
@@ -813,16 +810,25 @@ export class DeploymentEngine {
       },
     ]);
 
+    // 5. ONLY NOW stop the old active release's upstream process after verified promotion!
     if (previousActive && previousActive.id !== releaseId) {
+      await this.processManager.stopDaemon(`release-${project.id}-${previousActive.id}`);
       await this.repo.run("UPDATE releases SET health_status = 'stopped' WHERE id = ?", [previousActive.id]);
+      logs.push(`Gracefully retired previous upstream release ${previousActive.version} after verified gateway promotion.`);
     }
 
+    await this.repo.appendDeploymentJournal(
+      attemptId,
+      project.id,
+      'succeeded',
+      `Promoted ${version} live at ${gatewayUrl ?? 'artifact-only'} (upstream ${upstreamPort ?? 'n/a'})`
+    );
     await this.repo.insertAudit(
       'user',
       'deployment.succeeded',
       project.id,
       'succeeded',
-      `Release ${version} (${releaseId.slice(0, 8)}) activated on ${finalUrl ?? 'artifact-only'} (previous=${nextPreviousSuccessfulId?.slice(0, 8) ?? 'none'})`
+      `Release ${version} (${releaseId.slice(0, 8)}) live via gateway ${gatewayUrl ?? 'artifact-only'}`
     );
 
     const release = (await this.getRelease(releaseId))!;
@@ -834,19 +840,21 @@ export class DeploymentEngine {
     const rel = await this.getRelease(releaseId);
     if (!rel) return { healthy: false, pidAlive: false, status: null, url: null };
     const pidAlive = isPidAlive(rel.pid);
-    if (!rel.deployUrl) return { healthy: false, pidAlive, status: null, url: null };
-    for (const u of [`${rel.deployUrl}/api/health`, `${rel.deployUrl}/health`, rel.deployUrl]) {
+    const probeTarget = rel.upstreamPort ? `http://127.0.0.1:${rel.upstreamPort}` : rel.deployUrl;
+    if (!probeTarget) return { healthy: false, pidAlive, status: null, url: null };
+
+    for (const u of [`${probeTarget}/api/health`, `${probeTarget}/health`, probeTarget]) {
       try {
         const res = await fetch(u, { signal: AbortSignal.timeout(1500) });
         if (res.status >= 200 && res.status < 400) {
           await this.repo.run("UPDATE releases SET health_status = 'healthy' WHERE id = ?", [rel.id]);
-          return { healthy: true, pidAlive, status: res.status, url: u };
+          return { healthy: true, pidAlive, status: res.status, url: rel.gatewayUrl ?? u };
         }
       } catch {
         // try next
       }
     }
     await this.repo.run("UPDATE releases SET health_status = 'stopped' WHERE id = ?", [rel.id]);
-    return { healthy: false, pidAlive, status: null, url: rel.deployUrl };
+    return { healthy: false, pidAlive, status: null, url: rel.gatewayUrl ?? probeTarget };
   }
 }

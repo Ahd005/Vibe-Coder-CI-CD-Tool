@@ -13,8 +13,9 @@ export type SensitiveAction =
   | 'share_context_cloud_ai';
 
 /**
- * Deny-by-default permission gate backed by persistent `permission_records` and `audit_logs`.
- * Also enforces honest execution mode reporting (never claims Windows child processes are sandboxed).
+ * Deny-by-default scoped permission gate.
+ * Persists exact action scope (project, executionMode, executable, arguments, workingDir, expiration)
+ * in `permission_records` and never converts a single approval into unrestricted script permission.
  */
 export class PermissionManager {
   constructor(private readonly repo: VibeRepository) {}
@@ -25,13 +26,29 @@ export class PermissionManager {
     projectId: string | null;
     approvedByUser: boolean;
     details: string;
-  }): Promise<void> {
-    await this.repo.recordPermission({
+    executionMode?: ExecutionMode;
+    executable?: string | null;
+    arguments?: string | null;
+    workingDir?: string | null;
+    scope?: 'once' | 'session';
+    ttlSeconds?: number;
+  }): Promise<string> {
+    const expiresAt = params.approvedByUser
+      ? new Date(Date.now() + (params.ttlSeconds ?? 300) * 1000).toISOString()
+      : null;
+
+    const permId = await this.repo.recordPermission({
       projectId: params.projectId,
       action: params.action,
       actor: params.actor,
       approved: params.approvedByUser,
       details: params.details,
+      executionMode: params.executionMode ?? 'trusted_local',
+      executable: params.executable ?? null,
+      arguments: params.arguments ?? null,
+      workingDir: params.workingDir ?? null,
+      scope: params.scope ?? 'once',
+      expiresAt,
     });
 
     if (!params.approvedByUser) {
@@ -52,14 +69,15 @@ export class PermissionManager {
       `permission.${params.action}`,
       params.projectId,
       'allowed',
-      `Explicitly approved: ${params.details}`
+      `Scoped approval (${params.scope ?? 'once'}, id=${permId.slice(0, 8)}): ${params.details}`
     );
+    return permId;
   }
 
   public validateExecutionMode(mode: ExecutionMode, sandboxAvailable: boolean): void {
     if (mode === 'isolated_sandbox' && !sandboxAvailable) {
       throw new Error(
-        'Execution blocked: Isolated sandbox mode was requested, but no verified container/VM runtime (e.g. Docker) is available on this host. Switch to Trusted Project Mode explicitly if you trust this repository.'
+        'Execution blocked: Isolated sandbox mode was requested, but no verified container/VM runtime (e.g. Docker) is available on this host. Switch explicitly to Trusted Local Mode if you trust this repository.'
       );
     }
   }

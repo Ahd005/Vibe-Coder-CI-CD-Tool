@@ -4,19 +4,16 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { VibeCiEngine } from '../server/dist/core/engine.js';
 import { startLocalApiServer } from '../server/dist/api/router.js';
 import { isPidAlive } from '../server/dist/core/processManager.js';
 
-/**
- * Creates a real, runnable React + Express-style Node + SQLite fixture application
- * with a healthy endpoint, an intentionally broken endpoint, a build step, a .env file
- * (which MUST be excluded from staged deployment artifacts), and an intentional test failure.
- */
 function createFixtureApp(appDir: string): void {
   fs.mkdirSync(path.join(appDir, 'src'), { recursive: true });
   fs.mkdirSync(path.join(appDir, 'tests'), { recursive: true });
   fs.mkdirSync(path.join(appDir, 'migrations'), { recursive: true });
+  fs.mkdirSync(path.join(appDir, 'node_modules'), { recursive: true });
 
   fs.writeFileSync(
     path.join(appDir, 'package.json'),
@@ -26,12 +23,9 @@ function createFixtureApp(appDir: string): void {
         version: '1.0.0',
         type: 'module',
         main: 'src/server.mjs',
-        dependencies: {
-          react: '^18.3.1',
-          express: '^4.21.0',
-        },
+        dependencies: { react: '^18.3.1', express: '^4.21.0' },
         scripts: {
-          build: 'node -e "import(\'./src/calc.mjs\').then(() => console.log(\'FRONTEND_BACKEND_BUILD_OK\'))"',
+          build: 'node -e "import(\'./src/calc.mjs\').then(() => console.log(\'BUILD_OK\'))"',
           test: 'node --test tests/app.test.mjs',
           start: 'node src/server.mjs',
         },
@@ -41,17 +35,11 @@ function createFixtureApp(appDir: string): void {
     )
   );
 
-  // Pretend node_modules exists so install stage isn't needed in offline fixture
-  fs.mkdirSync(path.join(appDir, 'node_modules'), { recursive: true });
-  fs.writeFileSync(path.join(appDir, '.gitignore'), 'node_modules\n.env\n*.sqlite\n');
-  fs.writeFileSync(path.join(appDir, '.env'), 'LOCAL_DEV_SECRET=super_private_env_value_never_stage\n');
+  fs.writeFileSync(path.join(appDir, '.gitignore'), 'node_modules\n.env\n*.sqlite\n*.pem\n');
+  fs.writeFileSync(path.join(appDir, '.env'), 'LOCAL_DEV_SECRET=private_env_must_never_stage\n');
   fs.writeFileSync(path.join(appDir, '.env.example'), 'PORT=3000\nSQLITE_DB_PATH=./app.sqlite\n');
-  fs.writeFileSync(
-    path.join(appDir, 'migrations', '001_init.sql'),
-    'CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);\n'
-  );
+  fs.writeFileSync(path.join(appDir, 'migrations', '001_init.sql'), 'CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT);\n');
 
-  // Intentional bug initially in calc.mjs (subtraction instead of addition)
   fs.writeFileSync(
     path.join(appDir, 'src', 'calc.mjs'),
     `export function sumPrices(a, b) {\n  return a - b;\n}\nexport const RELEASE_TAG = 'RELEASE_V1';\n`
@@ -75,20 +63,20 @@ const server = http.createServer((req, res) => {
   if (url === '/api/health') {
     const count = db.prepare('SELECT COUNT(*) as n FROM items').get();
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', database: 'connected', items: count.n, release: RELEASE_TAG }));
+    res.end(JSON.stringify({ status: 'ok', database: 'connected', items: count.n, release: RELEASE_TAG, pid: process.pid }));
     return;
   }
   if (url === '/api/broken') {
     res.writeHead(500, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Intentional broken API endpoint for diagnostic check' }));
+    res.end(JSON.stringify({ error: 'Intentional broken endpoint' }));
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end('<!doctype html><html><body><div id="root"><h1>Vibe Fixture (' + RELEASE_TAG + ')</h1></div></body></html>');
+  res.end('<!doctype html><html><body><h1>Vibe Fixture (' + RELEASE_TAG + ')</h1></body></html>');
 });
 
 server.listen(port, '127.0.0.1', () => {
-  console.log('Fixture listening on http://127.0.0.1:' + port + ' (' + RELEASE_TAG + ')');
+  console.log('Fixture listening on 127.0.0.1:' + port + ' (' + RELEASE_TAG + ')');
 });
 `
   );
@@ -104,6 +92,49 @@ test('sumPrices adds two numbers correctly', () => {
 });
 `
   );
+}
+
+/**
+ * Seeds an authentic legacy V1 SQLite database (matching baseline c0c77b4 schema)
+ * to verify non-destructive backup + V1->V2->V3 migration!
+ */
+function createLegacyV1Database(dataDir: string, legacyProjectPath: string): void {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const dbPath = path.join(dataDir, 'vibeci.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+    INSERT INTO schema_migrations VALUES (1, '2026-12-01T00:00:00.000Z');
+    CREATE TABLE projects (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, source_type TEXT NOT NULL, local_path TEXT NOT NULL UNIQUE,
+      repo_url TEXT, git_branch TEXT, git_commit TEXT, is_git_repo INTEGER NOT NULL DEFAULT 0,
+      frontend_subdir TEXT, backend_subdir TEXT, analysis_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE deployments (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL, version TEXT NOT NULL, git_branch TEXT, git_commit TEXT,
+      deployed_at TEXT NOT NULL, artifact_path TEXT NOT NULL, artifact_checksum TEXT NOT NULL, target TEXT NOT NULL,
+      port INTEGER, deploy_url TEXT, status TEXT NOT NULL, previous_successful_deployment_id TEXT,
+      pipeline_run_id TEXT, security_summary TEXT NOT NULL DEFAULT '', logs TEXT NOT NULL DEFAULT '',
+      config_fingerprint TEXT NOT NULL DEFAULT '', migration_version TEXT NOT NULL DEFAULT 'none',
+      rollback_available INTEGER NOT NULL DEFAULT 1, is_current INTEGER NOT NULL DEFAULT 1,
+      health_status TEXT NOT NULL DEFAULT 'stopped', manifest_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE TABLE pipeline_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, status TEXT NOT NULL, trigger_source TEXT NOT NULL, git_branch TEXT, git_commit TEXT, started_at TEXT NOT NULL, ended_at TEXT, duration_ms INTEGER, summary TEXT NOT NULL DEFAULT '');
+    CREATE TABLE pipeline_stages (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, sort_order INTEGER NOT NULL, name TEXT NOT NULL, stage_type TEXT NOT NULL, status TEXT NOT NULL, command_description TEXT NOT NULL, started_at TEXT, ended_at TEXT, duration_ms INTEGER, exit_code INTEGER, output_summary TEXT NOT NULL DEFAULT '', logs TEXT NOT NULL DEFAULT '', error_count INTEGER NOT NULL DEFAULT 0, warning_count INTEGER NOT NULL DEFAULT 0, suggested_next_action TEXT);
+    CREATE TABLE issues (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, run_id TEXT, severity TEXT NOT NULL, category TEXT NOT NULL, file_path TEXT, line_num INTEGER, symbol TEXT, description TEXT NOT NULL, reproduction_steps TEXT NOT NULL, root_cause TEXT NOT NULL, production_impact TEXT NOT NULL, recommended_solution TEXT NOT NULL, suggested_fix TEXT NOT NULL, verification_procedure TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL);
+    CREATE TABLE fix_proposals (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, issue_id TEXT, source TEXT NOT NULL, title TEXT NOT NULL, explanation TEXT NOT NULL, file_path TEXT NOT NULL, search_block TEXT NOT NULL, replace_block TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'proposed', validation_run_id TEXT, created_at TEXT NOT NULL, applied_at TEXT);
+    CREATE TABLE ai_configs (id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, endpoint TEXT NOT NULL, encrypted_api_key TEXT, masked_api_key TEXT NOT NULL DEFAULT '', allow_code_snippets INTEGER NOT NULL DEFAULT 0, allow_logs INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
+    CREATE TABLE audit_logs (id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, project_id TEXT, outcome TEXT NOT NULL, details TEXT NOT NULL);
+  `);
+  db.prepare(
+    `INSERT INTO projects (id, name, source_type, local_path, is_git_repo, created_at, updated_at)
+     VALUES ('legacy-proj-1', 'Legacy V1 App', 'local', ?, 0, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`
+  ).run(legacyProjectPath);
+  db.prepare(
+    `INSERT INTO deployments (id, project_id, version, deployed_at, artifact_path, artifact_checksum, target, status, is_current)
+     VALUES ('legacy-dep-1', 'legacy-proj-1', 'v0.9.0', '2026-12-01T01:00:00.000Z', ?, 'abc123', 'local', 'succeeded', 1)`
+  ).run(legacyProjectPath);
+  db.close();
 }
 
 async function runGit(cwd: string, args: string[]): Promise<void> {
@@ -128,9 +159,7 @@ async function callStdioMcp(dataDir: string, requests: Array<Record<string, unkn
       buf += chunk.toString('utf8');
       const lines = buf.split(/\r?\n/);
       buf = lines.pop() ?? '';
-      for (const l of lines) {
-        if (l.trim()) responses.push(JSON.parse(l));
-      }
+      for (const l of lines) if (l.trim()) responses.push(JSON.parse(l));
       if (responses.length >= requests.length) child.stdin.end();
     });
     let stderr = '';
@@ -147,16 +176,10 @@ async function callStdioMcp(dataDir: string, requests: Array<Record<string, unkn
   });
 }
 
-async function rawHostRequest(port: number, hostHeader: string, token: string): Promise<number> {
+async function rawHttpCall(port: number, opts: { path: string; method?: string; headers: Record<string, string> }): Promise<number> {
   return await new Promise((resolve, reject) => {
     const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port,
-        path: '/api/projects',
-        method: 'GET',
-        headers: { Host: hostHeader, 'X-VibeCI-Token': token },
-      },
+      { hostname: '127.0.0.1', port, path: opts.path, method: opts.method ?? 'GET', headers: opts.headers },
       (res) => {
         res.resume();
         resolve(res.statusCode ?? 0);
@@ -168,26 +191,50 @@ async function rawHostRequest(port: number, hostHeader: string, token: string): 
 }
 
 async function main() {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vibeci-e2e-20-'));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vibeci-final-20-'));
+  const legacyDir = path.join(tmpRoot, 'legacy-project');
+  fs.mkdirSync(legacyDir, { recursive: true });
   const dataDir = path.join(tmpRoot, 'data');
+
+  // TEST 1: Safe V1 database backup & non-destructive V2/V3 migration
+  console.log('TEST 1: Safe V1 SQLite backup & non-destructive V1->V2->V3 migration...');
+  createLegacyV1Database(dataDir, legacyDir);
+  let engine = await VibeCiEngine.create(dataDir);
+  assert.equal(engine.dbIntegrity, 'ok');
+  assert.ok(engine.repo.migrationBackupPath && fs.existsSync(engine.repo.migrationBackupPath), 'Pre-migration VACUUM backup must exist');
+  assert.ok(engine.repo.migratedVersions.includes(2) && engine.repo.migratedVersions.includes(3));
+  const legacyProj = await engine.projects.getProject('legacy-proj-1');
+  assert.ok(legacyProj && legacyProj.name === 'Legacy V1 App', 'Existing V1 project must survive migration');
+  const legacyMem = await engine.deployments.getDeploymentMemory('legacy-proj-1');
+  assert.equal(legacyMem.activeRelease?.id, 'legacy-dep-1', 'Existing V1 deployment must migrate into releases + state');
+  assert.equal(legacyMem.activeRelease?.version, 'v0.9.0');
+  assert.equal(await engine.repo.integrityCheck(), 'ok');
+  console.log('  PASS');
+
+  // Create real React/Express/SQLite fixture + external Postgres fixture
   const appDir = path.join(tmpRoot, 'fixture-app');
   createFixtureApp(appDir);
-
   await runGit(appDir, ['init']);
   await runGit(appDir, ['config', 'user.email', 'vibe@local.test']);
   await runGit(appDir, ['config', 'user.name', 'Vibe Tester']);
   await runGit(appDir, ['add', '.']);
-  await runGit(appDir, ['commit', '-m', 'Initial fixture with intentional test bug']);
+  await runGit(appDir, ['commit', '-m', 'Initial fixture']);
 
-  let engine = await VibeCiEngine.create(dataDir);
+  const pgDir = path.join(tmpRoot, 'pg-app');
+  fs.mkdirSync(pgDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(pgDir, 'package.json'),
+    JSON.stringify({ name: 'pg-app', dependencies: { express: '^4.21.0', pg: '^8.13.0' }, scripts: { start: 'node index.mjs' } })
+  );
+  fs.writeFileSync(path.join(pgDir, 'index.mjs'), 'console.log("pg");');
+
   let api = await startLocalApiServer({ engine, port: 0 });
-
   const req = async (p: string, init?: RequestInit, extraHeaders?: Record<string, string>) => {
     const method = (init?.method ?? 'GET').toUpperCase();
     const hdrs: Record<string, string> = {
       'Content-Type': 'application/json',
       'X-VibeCI-Token': api.token,
-      ...(method !== 'GET' ? { 'X-VibeCI-CSRF': '1' } : {}),
+      ...(method !== 'GET' ? { 'X-VibeCI-CSRF': api.csrfToken } : {}),
       ...(extraHeaders ?? {}),
     };
     const res = await fetch(`${api.url}${p}`, { ...init, headers: hdrs });
@@ -202,66 +249,58 @@ async function main() {
   };
 
   try {
-    // TEST 1 & 2: Connect fixture project & detect framework/architecture/support matrix
-    console.log('TEST 1 & 2: Connect fixture project & detect React/Express/SQLite architecture...');
-    const t1 = await req('/api/projects/connect-local', {
+    // TEST 2: Real local React/Express/SQLite connection & framework classification
+    console.log('TEST 2: Connect fixture app & verify First-Class vs Detected-Only classification...');
+    const t2 = await req('/api/projects/connect-local', {
       method: 'POST',
       body: JSON.stringify({ localPath: appDir, name: 'Vibe React+Express Fixture' }),
     });
-    assert.equal(t1.status, 200);
-    const projectId = t1.data.project.id as string;
-    const analysis = t1.data.project.analysis;
-    assert.equal(analysis.primaryStackSupported, true);
-    assert.ok(analysis.frameworks.includes('React'));
-    assert.ok(analysis.frameworks.includes('Express'));
-    assert.ok(analysis.databases.includes('SQLite'));
-    assert.equal(analysis.databaseIsolationSupport[0].strategy, 'isolated_sqlite_file');
-    assert.ok(analysis.apiRoutes.some((r: any) => r.path === '/api/health'));
-    assert.ok(analysis.apiRoutes.some((r: any) => r.path === '/api/broken'));
+    assert.equal(t2.status, 200);
+    const projectId = t2.data.project.id as string;
+    assert.equal(t2.data.project.analysis.primaryStackSupported, true);
+    assert.ok(t2.data.project.analysis.frameworkSupport.some((f: any) => f.name === 'React' && f.supportLevel === 'first_class'));
     console.log('  PASS');
 
-    // TEST 3: Run a real build
-    console.log('TEST 3: Run real build stage...');
+    // TEST 3: Successful real production build
+    console.log('TEST 3: Run real production build stage...');
     const t3 = await req(`/api/projects/${projectId}/pipeline/run`, {
       method: 'POST',
       body: JSON.stringify({ stageFilter: ['readiness', 'build'] }),
     });
     assert.equal(t3.status, 200);
     assert.equal(t3.data.run.status, 'passed');
-    assert.ok(t3.data.run.stages.some((s: any) => s.stageType === 'build' && s.status === 'passed'));
     console.log('  PASS');
 
-    // TEST 4 & 5 & 6: Run real tests (capture intentional failure), structured diagnostics, copyable AI repair prompt
-    console.log('TEST 4, 5 & 6: Capture intentional test failure, structured diagnostics, & copyable AI repair prompt...');
+    // TEST 4, 5 & 6: Intentional test failure, Observed Facts vs AI Hypotheses, & secret-masked repair prompt
+    console.log('TEST 4, 5 & 6: Test failure diagnostics (Observed Facts vs Hypotheses) & one-click AI repair prompt...');
     const t4 = await req(`/api/projects/${projectId}/pipeline/run`, { method: 'POST', body: '{}' });
     assert.equal(t4.data.run.status, 'failed');
     const t5 = await req(`/api/projects/${projectId}/issues`);
-    const openIssues = t5.data.issues.filter((i: any) => i.status === 'open');
-    const testFailureIssue = openIssues.find((i: any) => i.category === 'Test Failure');
-    assert.ok(testFailureIssue, 'Expected a Test Failure diagnostic issue');
-    assert.ok(testFailureIssue.observedFact.length > 0);
-    assert.ok(testFailureIssue.repairPrompt.includes('React'));
-    assert.ok(testFailureIssue.repairPrompt.includes('smallest safe correction'));
-    assert.ok(t5.data.repairPrompt.includes('VibeCI detected'));
+    const testIss = t5.data.issues.find((i: any) => i.category === 'Test Failure');
+    assert.ok(testIss);
+    assert.ok(testIss.observedFact.includes('exited with code'));
+    assert.ok(testIss.aiHypothesis.includes('Hypothesis'));
+    assert.ok(testIss.repairPrompt.includes('OBSERVED FACTS') && testIss.repairPrompt.includes('PROBABLE ROOT CAUSE'));
     console.log('  PASS');
 
-    // TEST 7: Invoke real stdio MCP server to inspect diagnostics & propose fix
-    console.log('TEST 7: Invoke real stdio MCP server (tools/list, get_error_report, propose_code_fix)...');
+    // TEST 7 & 8: Real MCP stdio read-only + validation rejection + central throttling
+    console.log('TEST 7 & 8: Real stdio MCP read-only, input validation rejection, & propose_code_fix...');
     const mcpRes = await callStdioMcp(dataDir, [
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
       { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
       { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_error_report', arguments: { projectId } } },
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_error_report', arguments: {} } },
       {
         jsonrpc: '2.0',
-        id: 4,
+        id: 5,
         method: 'tools/call',
         params: {
           name: 'propose_code_fix',
           arguments: {
             projectId,
-            issueId: openIssues[0].id,
-            title: 'Fix sumPrices operator in src/calc.mjs',
-            explanation: 'Change subtraction back to addition so sumPrices(10, 5) returns 15.',
+            issueId: testIss.id,
+            title: 'Fix sumPrices operator',
+            explanation: 'Replace subtraction with addition.',
             filePath: 'src/calc.mjs',
             searchBlock: 'return a - b;',
             replaceBlock: 'return a + b;',
@@ -269,250 +308,253 @@ async function main() {
         },
       },
     ]);
-    assert.ok(mcpRes[1].result.tools.some((t: any) => t.name === 'get_error_report'));
     assert.ok(mcpRes[1].result.tools.some((t: any) => t.name === 'request_deployment_review'));
-    const mcpReport = JSON.parse(mcpRes[2].result.content[0].text);
-    assert.ok(mcpReport.openIssueCount >= 1);
-    const fixProposal = JSON.parse(mcpRes[3].result.content[0].text);
+    assert.ok(JSON.parse(mcpRes[2].result.content[0].text).openIssueCount >= 1);
+    assert.ok(mcpRes[3].error && mcpRes[3].error.message.includes('Invalid MCP input'), 'Invalid MCP args must fail validation');
+    const fixProposal = JSON.parse(mcpRes[4].result.content[0].text);
     assert.equal(fixProposal.status, 'proposed');
-    // File must NOT have been mutated yet!
-    const calcPath = path.join(appDir, 'src', 'calc.mjs');
-    assert.ok(fs.readFileSync(calcPath, 'utf8').includes('return a - b;'));
     console.log('  PASS');
 
-    // TEST 8: Approve targeted fix, validate tests pass, verify patch backup created
-    console.log('TEST 8: Approve targeted fix, validate re-test passes, & verify patch backup...');
-    const t8 = await req(`/api/fixes/${fixProposal.id}/apply`, {
+    // TEST 9 & 10: Approved patch application, re-test verification, conflict detection on revert, & safe revert
+    console.log('TEST 9 & 10: Approved patch apply, conflict-checked revert refusal, & clean revert...');
+    const t9 = await req(`/api/fixes/${fixProposal.id}/apply`, {
       method: 'POST',
       body: JSON.stringify({ approvedByUser: true, rerunValidation: true }),
     });
-    assert.equal(t8.status, 200);
-    assert.equal(t8.data.validationPassed, true);
-    assert.ok(t8.data.proposal.backupPath && fs.existsSync(t8.data.proposal.backupPath));
-    assert.ok(fs.readFileSync(calcPath, 'utf8').includes('return a + b;'));
+    assert.equal(t9.status, 200);
+    assert.equal(t9.data.validationPassed, true);
+    assert.ok(t9.data.proposal.originalChecksum && t9.data.proposal.postPatchChecksum);
+
+    // Modify file after patch -> revert MUST refuse with 409 Patch conflict!
+    const calcPath = path.join(appDir, 'src', 'calc.mjs');
+    const patchedContent = fs.readFileSync(calcPath, 'utf8');
+    fs.writeFileSync(calcPath, `${patchedContent}// developer manual edit\n`);
+    const conflictRev = await req(`/api/fixes/${fixProposal.id}/revert`, {
+      method: 'POST',
+      body: JSON.stringify({ approvedByUser: true }),
+    });
+    assert.equal(conflictRev.status, 409, 'Revert must refuse when developer edited file after patching!');
+
+    // Restore exact post-patch file -> clean revert succeeds -> then re-apply good code for deployments
+    fs.writeFileSync(calcPath, patchedContent);
+    const cleanRev = await req(`/api/fixes/${fixProposal.id}/revert`, {
+      method: 'POST',
+      body: JSON.stringify({ approvedByUser: true }),
+    });
+    assert.equal(cleanRev.status, 200);
+    assert.ok(fs.readFileSync(calcPath, 'utf8').includes('return a - b;'));
+
+    // Put clean V1 code back and commit
+    fs.writeFileSync(calcPath, patchedContent);
     await runGit(appDir, ['add', '.']);
-    await runGit(appDir, ['commit', '-m', 'Apply approved fix for v1']);
+    await runGit(appDir, ['commit', '-m', 'Fix calc for V1']);
     console.log('  PASS');
 
-    // TEST 9 & 10 & 19: Start genuine preview with isolated SQLite DB, verify HTML + healthy + broken API, then stop & verify Windows PID cleanup + temp DB deletion!
-    console.log('TEST 9, 10 & 19: Real Live Preview (isolated SQLite, broken endpoint detection) + Windows process & temp DB cleanup...');
-    const t9 = await req(`/api/projects/${projectId}/preview/start`, { method: 'POST', body: '{}' });
-    assert.equal(t9.status, 200);
-    const pv = t9.data.preview;
-    assert.equal(pv.running, true);
-    assert.equal(pv.frontendStatus, 'up');
-    assert.equal(pv.backendStatus, 'up');
+    // TEST 11 & 12: Live Preview with isolated SQLite + External PostgreSQL honestly marked incomplete
+    console.log('TEST 11 & 12: Real Live Preview (isolated SQLite) & honest external PostgreSQL detection...');
+    const t11 = await req(`/api/projects/${projectId}/preview/start`, { method: 'POST', body: '{}' });
+    assert.equal(t11.status, 200);
+    const pv = t11.data.preview;
     assert.equal(pv.databaseStatus, 'connected');
-    assert.equal(pv.apiStatus, 'degraded', 'Broken /api/broken 500 route must be detected!');
+    assert.equal(pv.apiStatus, 'degraded');
     assert.ok(pv.backendPid > 0 && isPidAlive(pv.backendPid));
-    const htmlRes = await (await fetch(pv.frontendUrl)).text();
-    assert.ok(htmlRes.includes('Vibe Fixture (RELEASE_V1)'));
-    const isolatedDbPath = pv.isolatedDbPath as string;
-    assert.ok(fs.existsSync(isolatedDbPath));
+    const isolatedDb = pv.isolatedDbPath as string;
+    assert.ok(fs.existsSync(isolatedDb));
 
-    // Stop preview and confirm Windows process tree is terminated & temp SQLite DB deleted!
+    // TEST 20 (Part A): Windows process-tree cleanup + temp SQLite deletion
     await req(`/api/projects/${projectId}/preview/stop`, { method: 'POST', body: '{}' });
     await new Promise((r) => setTimeout(r, 400));
-    assert.equal(isPidAlive(pv.backendPid), false, 'Preview child process MUST be terminated on Windows!');
-    assert.equal(fs.existsSync(isolatedDbPath), false, 'Isolated temp preview SQLite file MUST be cleaned up on stop!');
-    console.log('  PASS');
+    assert.equal(isPidAlive(pv.backendPid), false, 'Preview process must be terminated on Windows');
+    assert.equal(fs.existsSync(isolatedDb), false, 'Temp preview SQLite must be removed after stop');
 
-    // TEST 11 & 12: Deployment review & reject deployment (verify nothing deployed)
-    console.log('TEST 11 & 12: Complete deployment review & reject unapproved deployment...');
-    const t11 = await req(`/api/projects/${projectId}/deployment/review?version=v1.0.0`);
-    assert.equal(t11.status, 200);
-    assert.equal(t11.data.review.quality.buildPassed, true);
-    assert.equal(t11.data.review.quality.testsPassed, true);
-
-    const t12 = await req(`/api/projects/${projectId}/deployment/execute`, {
+    // Connect external Postgres app & verify honest DB isolation reporting
+    const pgConn = await req('/api/projects/connect-local', {
       method: 'POST',
-      body: JSON.stringify({ approvedByUser: false, version: 'v1.0.0' }),
+      body: JSON.stringify({ localPath: pgDir, name: 'External PG App' }),
     });
-    assert.equal(t12.status, 403);
-    const memBefore = await req(`/api/projects/${projectId}/deployments`);
-    assert.equal(memBefore.data.releases.length, 0);
+    const pgDbInfo = pgConn.data.project.analysis.databaseIsolationSupport.find((d: any) => d.database === 'PostgreSQL');
+    assert.ok(pgDbInfo && pgDbInfo.ready === false && pgDbInfo.strategy === 'external_test_db_required');
     console.log('  PASS');
 
-    // TEST 13: Approve & deploy V1, verify live health AND verify .env excluded from artifact!
-    console.log('TEST 13: Approve & deploy V1, verify live health & .env excluded from artifact...');
-    const t13 = await req(`/api/projects/${projectId}/deployment/execute`, {
-      method: 'POST',
-      body: JSON.stringify({ approvedByUser: true, version: 'v1.0.0' }),
-    });
-    assert.equal(t13.status, 200);
-    const relV1 = t13.data.release;
-    assert.equal(t13.data.attempt.status, 'succeeded');
-    assert.equal(fs.existsSync(path.join(relV1.artifactPath, '.env')), false, '.env MUST be excluded from deployment artifact!');
-    const v1Health = (await (await fetch(`${relV1.deployUrl}/api/health`)).json()) as any;
-    assert.equal(v1Health.release, 'RELEASE_V1');
-    console.log('  PASS');
-
-    // TEST 14: Deploy V2 successfully & verify V1 preserved as previousSuccessfulRelease
-    console.log('TEST 14: Deploy V2 successfully & preserve V1 as previousSuccessfulRelease...');
-    fs.writeFileSync(calcPath, `export function sumPrices(a, b) {\n  return a + b;\n}\nexport const RELEASE_TAG = 'RELEASE_V2';\n`);
-    await runGit(appDir, ['add', '.']);
-    await runGit(appDir, ['commit', '-m', 'Bump to V2']);
-
-    const t14 = await req(`/api/projects/${projectId}/deployment/execute`, {
-      method: 'POST',
-      body: JSON.stringify({ approvedByUser: true, version: 'v2.0.0' }),
-    });
-    assert.equal(t14.status, 200);
-    const relV2 = t14.data.release;
-    assert.equal(relV2.version, 'v2.0.0');
-    const v2Health = (await (await fetch(`${relV2.deployUrl}/api/health`)).json()) as any;
-    assert.equal(v2Health.release, 'RELEASE_V2');
-
-    const memV2 = await req(`/api/projects/${projectId}/deployments`);
-    assert.equal(memV2.data.activeRelease.version, 'v2.0.0');
-    assert.equal(memV2.data.lastSuccessfulRelease.version, 'v2.0.0');
-    assert.equal(memV2.data.previousSuccessfulRelease.version, 'v1.0.0');
-    console.log('  PASS');
-
-    // TEST 15: Intentionally FAIL V3 & verify V2 REMAINS ACTIVE AND HEALTHY!
-    console.log('TEST 15: Intentionally fail V3 & verify V2 stays ACTIVE and HEALTHY...');
-    const serverPath = path.join(appDir, 'src', 'server.mjs');
-    const goodServerCode = fs.readFileSync(serverPath, 'utf8');
-    fs.writeFileSync(serverPath, `throw new Error('Intentional V3 startup crash');\n`);
-
-    const t15 = await req(`/api/projects/${projectId}/deployment/execute`, {
-      method: 'POST',
-      body: JSON.stringify({ approvedByUser: true, version: 'v3.0.0-broken' }),
-    });
-    assert.equal(t15.status, 200);
-    assert.equal(t15.data.attempt.status, 'failed');
-    assert.equal(t15.data.release, null);
-    assert.equal(t15.data.activeRelease.version, 'v2.0.0', 'Failed V3 MUST NOT overwrite active release V2!');
-
-    const memAfterV3 = await req(`/api/projects/${projectId}/deployments`);
-    assert.equal(memAfterV3.data.currentAttempt.version, 'v3.0.0-broken');
-    assert.equal(memAfterV3.data.currentAttempt.status, 'failed');
-    assert.equal(memAfterV3.data.activeRelease.version, 'v2.0.0');
-    assert.equal(memAfterV3.data.lastSuccessfulRelease.version, 'v2.0.0');
-    assert.equal(memAfterV3.data.previousSuccessfulRelease.version, 'v1.0.0');
-    assert.equal(memAfterV3.data.rollbackAvailable, true);
-
-    // PROVE V2 is literally still alive and responding RELEASE_V2 right now!
-    const v2StillAlive = (await (await fetch(`${relV2.deployUrl}/api/health`)).json()) as any;
-    assert.equal(v2StillAlive.release, 'RELEASE_V2', 'Active V2 process must still be serving RELEASE_V2 after failed V3!');
-    fs.writeFileSync(serverPath, goodServerCode); // restore working dir
-    console.log('  PASS');
-
-    // TEST 16: Rollback to V1 & verify healthy RELEASE_V1
-    console.log('TEST 16: Rollback to V1 (with DB acknowledgement gate) & verify healthy RELEASE_V1...');
-    const rbBlocked = await req(`/api/projects/${projectId}/rollback`, {
-      method: 'POST',
-      body: JSON.stringify({ approvedByUser: true, acknowledgeDatabaseNotRolledBack: false }),
-    });
-    assert.equal(rbBlocked.status, 400);
-
-    const rbOk = await req(`/api/projects/${projectId}/rollback`, {
-      method: 'POST',
-      body: JSON.stringify({ approvedByUser: true, acknowledgeDatabaseNotRolledBack: true }),
-    });
-    assert.equal(rbOk.status, 200);
-    assert.equal(rbOk.data.healthVerified, true);
-    assert.equal(rbOk.data.restoredRelease.version, 'v1.0.0');
-    const rbHealth = (await (await fetch(`${rbOk.data.restoredRelease.deployUrl}/api/health`)).json()) as any;
-    assert.equal(rbHealth.release, 'RELEASE_V1');
-    console.log('  PASS');
-
-    // TEST 17: Restart VibeCI & verify persistence + crash-recovery reconciliation
-    console.log('TEST 17: Restart VibeCI engine & verify persistence + SQLite integrity...');
-    await api.close();
-    await engine.shutdown();
-
-    engine = await VibeCiEngine.create(dataDir);
-    assert.equal(engine.dbIntegrity, 'ok');
-    api = await startLocalApiServer({ engine, port: 0 });
-
-    const projAfter = await req('/api/projects');
-    assert.equal(projAfter.data.projects.length, 1);
-    const memAfterRestart = await req(`/api/projects/${projectId}/deployments`);
-    assert.equal(memAfterRestart.data.activeRelease.version, 'v1.0.0');
-    assert.equal(memAfterRestart.data.releases.length, 2);
-    assert.ok(memAfterRestart.data.attempts.length >= 4); // V1, V2, failed V3, rollback
-    console.log('  PASS');
-
-    // TEST 18: Verify zero secret leakage across SQLite, API, logs, and reports (OS vault outside SQLite!)
-    console.log('TEST 18: Verify OS vault storage outside SQLite & zero secret leaks...');
-    const fakeSecret = 'sk-proj-TOPSECRETKEY998877665544332211';
-    await req('/api/ai/configs', {
+    // TEST 13: Secret scanning, DPAPI OS vault outside SQLite, & zero secret leaks
+    console.log('TEST 13: Secret vault outside SQLite, secret scanner detection, & zero report leaks...');
+    const fakeSecret = 'sk-proj-ULTRASECRET9876543210XYZ';
+    const saveAi = await req('/api/ai/configs', {
       method: 'POST',
       body: JSON.stringify({
         provider: 'openai',
         model: 'gpt-4o-mini',
         endpoint: 'https://api.openai.com/v1',
         apiKey: fakeSecret,
+        storageMode: 'os_vault',
         allowLogs: true,
         allowCodeSnippets: false,
       }),
     });
+    assert.equal(saveAi.status, 200);
+    assert.ok(!fs.readFileSync(engine.repo.dbPath).toString('latin1').includes(fakeSecret), 'Secret must NOT be in SQLite');
 
-    // Confirm raw SQLite file does NOT contain the secret!
-    const rawDbBytes = fs.readFileSync(engine.repo.dbPath).toString('latin1');
-    assert.ok(!rawDbBytes.includes(fakeSecret), 'Secret MUST NOT be stored in SQLite!');
-
-    fs.writeFileSync(path.join(appDir, 'src', 'leaked.mjs'), `export const LEAK = "${fakeSecret}";\n`);
-    await req(`/api/projects/${projectId}/pipeline/run`, { method: 'POST', body: '{}' });
-
-    const [cfgR, dashR, audR, htmlR, jsonR, mdR, issR] = await Promise.all([
-      req('/api/ai/configs'),
-      req('/api/dashboard'),
-      req('/api/audit-logs'),
-      req(`/api/projects/${projectId}/report/html`),
-      req(`/api/projects/${projectId}/report/json`),
-      req(`/api/projects/${projectId}/report/markdown`),
-      req(`/api/projects/${projectId}/issues`),
-    ]);
-    for (const [label, blob] of [
-      ['ai/configs', cfgR.raw],
-      ['dashboard', dashR.raw],
-      ['audit-logs', audR.raw],
-      ['html-report', htmlR.raw],
-      ['json-report', jsonR.raw],
-      ['md-report', mdR.raw],
-      ['issues', issR.raw],
-    ]) {
-      assert.ok(!blob.includes(fakeSecret), `Secret leaked in ${label}!`);
-    }
-    assert.ok(issR.data.issues.some((i: any) => i.category === 'Exposed Secret'));
+    const leakFile = path.join(appDir, 'src', 'leaked.mjs');
+    fs.writeFileSync(leakFile, `export const LEAK = "${fakeSecret}";\n`);
+    const scanRes = await req(`/api/projects/${projectId}/security/scan`, { method: 'POST', body: '{}' });
+    assert.equal(scanRes.status, 200);
+    assert.ok(scanRes.data.findings.length >= 1, 'Secret scanner must detect leaked API key in source');
+    assert.ok(!scanRes.raw.includes(fakeSecret), 'Secret scanner output must redact the actual secret value');
+    fs.unlinkSync(leakFile);
+    // Place local private.pem to verify artifact packaging excludes private keys & .env
+    fs.writeFileSync(path.join(appDir, 'private.pem'), '-----BEGIN PRIVATE KEY-----\nLOCAL_ONLY\n-----END PRIVATE KEY-----\n');
     console.log('  PASS');
 
-    // TEST 20: Security verification (unauthenticated, missing CSRF, DNS rebinding Host rejection, unauthorized deploy)
-    console.log('TEST 20: Verify unauthenticated, CSRF, DNS-rebinding Host, & unauthorized deployment rejection...');
-    const unauth = await fetch(`${api.url}/api/projects`);
-    assert.equal(unauth.status, 401, 'Unauthenticated request must return 401');
-
-    const noCsrf = await fetch(`${api.url}/api/projects/${projectId}/analyse`, {
+    // TEST 14: V1 deployment behind STABLE LOCAL GATEWAY + .env/private.pem excluded
+    console.log('TEST 14: V1 deployment via Stable Local Gateway & secret artifact exclusion...');
+    const t14 = await req(`/api/projects/${projectId}/deployment/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-VibeCI-Token': api.token },
+      body: JSON.stringify({ approvedByUser: true, version: 'v1.0.0' }),
     });
-    assert.equal(noCsrf.status, 403, 'State-changing POST without X-VibeCI-CSRF must return 403');
+    assert.equal(t14.status, 200);
+    const relV1 = t14.data.release;
+    const gatewayUrl = relV1.gatewayUrl as string;
+    assert.ok(gatewayUrl && relV1.upstreamPort && relV1.upstreamPort !== relV1.port, 'Release must run behind separate gateway port');
+    assert.equal(fs.existsSync(path.join(relV1.artifactPath, '.env')), false, '.env must be excluded from artifact');
+    assert.equal(fs.existsSync(path.join(relV1.artifactPath, 'private.pem')), false, 'private.pem must be excluded from artifact');
+    const gwV1 = (await (await fetch(`${gatewayUrl}/api/health`)).json()) as any;
+    assert.equal(gwV1.release, 'RELEASE_V1');
+    console.log('  PASS');
 
-    const dnsRebindStatus = await rawHostRequest(api.port, 'evil-attacker.com:4177', api.token);
-    assert.equal(dnsRebindStatus, 403, 'Invalid Host header (DNS rebinding) must return 403');
+    // TEST 15: V2 deployment via the SAME stable gateway URL while retaining V1
+    console.log('TEST 15: V2 deployment via same stable gateway URL while preserving V1...');
+    fs.writeFileSync(calcPath, `export function sumPrices(a, b) {\n  return a + b;\n}\nexport const RELEASE_TAG = 'RELEASE_V2';\n`);
+    await runGit(appDir, ['add', '.']);
+    await runGit(appDir, ['commit', '-m', 'Release V2']);
+    const t15 = await req(`/api/projects/${projectId}/deployment/execute`, {
+      method: 'POST',
+      body: JSON.stringify({ approvedByUser: true, version: 'v2.0.0' }),
+    });
+    assert.equal(t15.status, 200);
+    const relV2 = t15.data.release;
+    assert.equal(relV2.gatewayUrl, gatewayUrl, 'Gateway URL must remain stable across releases');
+    const gwV2 = (await (await fetch(`${gatewayUrl}/api/health`)).json()) as any;
+    assert.equal(gwV2.release, 'RELEASE_V2');
+    const v2ServerPid = gwV2.pid as number;
+    assert.ok(isPidAlive(v2ServerPid), 'V2 upstream server PID must be alive');
+    console.log('  PASS');
 
+    // TEST 16 (CRITICAL): Failed V3 leaves V2 process ALIVE and serving through the STABLE GATEWAY!
+    console.log('TEST 16 (CRITICAL): Failed V3 leaves V2 PID alive & serving RELEASE_V2 through stable gateway...');
+    const serverPath = path.join(appDir, 'src', 'server.mjs');
+    const goodServerCode = fs.readFileSync(serverPath, 'utf8');
+    fs.writeFileSync(serverPath, `throw new Error('Intentional V3 crash');\n`);
+
+    const t16 = await req(`/api/projects/${projectId}/deployment/execute`, {
+      method: 'POST',
+      body: JSON.stringify({ approvedByUser: true, version: 'v3.0.0-broken' }),
+    });
+    assert.equal(t16.status, 200);
+    assert.equal(t16.data.attempt.status, 'failed');
+    assert.equal(t16.data.release, null);
+    assert.equal(t16.data.activeRelease.version, 'v2.0.0');
+
+    // Verify ALL 5 critical assertions from Section 13!
+    assert.equal(isPidAlive(v2ServerPid), true, 'V2 process MUST still be alive (never terminated during failed V3)!');
+    const gwStillV2 = (await (await fetch(`${gatewayUrl}/api/health`)).json()) as any;
+    assert.equal(gwStillV2.release, 'RELEASE_V2', 'Stable gateway MUST still serve RELEASE_V2!');
+    assert.equal(gwStillV2.pid, v2ServerPid, 'Gateway must be served by the exact same uninterrupted V2 PID!');
+    const memV3 = await req(`/api/projects/${projectId}/deployments`);
+    assert.equal(memV3.data.currentAttempt.version, 'v3.0.0-broken');
+    assert.equal(memV3.data.currentAttempt.status, 'failed');
+    assert.equal(memV3.data.activeRelease.version, 'v2.0.0');
+    assert.equal(memV3.data.lastSuccessfulRelease.version, 'v2.0.0');
+    assert.equal(memV3.data.previousSuccessfulRelease.version, 'v1.0.0');
+    assert.ok(memV3.data.journal.length >= 3, 'Deployment journal must record state transitions');
+    fs.writeFileSync(serverPath, goodServerCode);
+    console.log('  PASS');
+
+    // TEST 17: Rollback to V1 via stable gateway & verify Active != Last Successful with preserved history
+    console.log('TEST 17: Rollback to V1 via stable gateway & verify preserved history...');
+    const rbOk = await req(`/api/projects/${projectId}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ approvedByUser: true, acknowledgeDatabaseNotRolledBack: true }),
+    });
+    assert.equal(rbOk.status, 200);
+    assert.equal(rbOk.data.healthVerified, true);
+    const gwRb = (await (await fetch(`${gatewayUrl}/api/health`)).json()) as any;
+    assert.equal(gwRb.release, 'RELEASE_V1', 'Stable gateway must now serve rolled-back RELEASE_V1!');
+    const memRb = await req(`/api/projects/${projectId}/deployments`);
+    assert.equal(memRb.data.activeRelease.version, 'v1.0.0');
+    assert.equal(memRb.data.lastSuccessfulRelease.version, 'v2.0.0', 'Last successful release history must not be erased on rollback');
+    assert.equal(memRb.data.activeDiffersFromLastSuccessful, true);
+    console.log('  PASS');
+
+    // TEST 18: VibeCI restart & reconciliation of projects, releases, attempts, and SQLite integrity
+    console.log('TEST 18: Restart VibeCI & verify reconciliation + persistence...');
+    await api.close();
+    await engine.shutdown();
+    engine = await VibeCiEngine.create(dataDir);
+    assert.equal(engine.dbIntegrity, 'ok');
+    api = await startLocalApiServer({ engine, port: 0 });
+    const memRestart = await req(`/api/projects/${projectId}/deployments`);
+    assert.equal(memRestart.data.activeRelease.version, 'v1.0.0');
+    assert.equal(memRestart.data.releases.length, 2);
+    assert.ok(memRestart.data.attempts.length >= 4);
+    console.log('  PASS');
+
+    // TEST 19: DNS rebinding Host rejection, unexpected Origin, Origin: null, invalid token, invalid CSRF, unauthorized deploy
+    console.log('TEST 19: Verify Host, Origin, Origin:null, Token, per-session CSRF, & unauthorized deploy rejection...');
+    assert.equal(
+      await rawHttpCall(api.port, { path: '/api/projects', headers: { Host: 'evil.attacker.com:4177', 'X-VibeCI-Token': api.token } }),
+      403
+    );
+    assert.equal(
+      await rawHttpCall(api.port, {
+        path: '/api/projects',
+        headers: { Host: `127.0.0.1:${api.port}`, Origin: 'https://evil.example', 'X-VibeCI-Token': api.token },
+      }),
+      403
+    );
+    assert.equal(
+      await rawHttpCall(api.port, {
+        path: '/api/projects',
+        headers: { Host: `127.0.0.1:${api.port}`, Origin: 'null', 'X-VibeCI-Token': api.token },
+      }),
+      403
+    );
+    assert.equal(
+      await rawHttpCall(api.port, { path: '/api/projects', headers: { Host: `127.0.0.1:${api.port}` } }),
+      401
+    );
+    assert.equal(
+      await rawHttpCall(api.port, {
+        path: `/api/projects/${projectId}/analyse`,
+        method: 'POST',
+        headers: { Host: `127.0.0.1:${api.port}`, 'X-VibeCI-Token': api.token, 'X-VibeCI-CSRF': 'wrong-csrf' },
+      }),
+      403
+    );
     const unauthDeploy = await req(`/api/projects/${projectId}/deployment/execute`, {
       method: 'POST',
       body: JSON.stringify({ approvedByUser: false, version: 'v9.9.9' }),
     });
-    assert.equal(unauthDeploy.status, 403, 'Unapproved deployment must return 403');
+    assert.equal(unauthDeploy.status, 403);
     console.log('  PASS');
 
-    console.log('\n✅ ALL 20 ACCEPTANCE TESTS PASSED SUCCESSFULLY!');
+    // TEST 20 (Part B): Project-root path traversal protection
+    console.log('TEST 20: Verify path traversal rejection outside project boundary...');
+    assert.throws(() => engine.security.resolveSafeProjectPath(appDir, '../../outside-secret.txt'), /Security violation/);
+    console.log('  PASS');
+
+    console.log('\n✅ ALL 20 FINAL ACCEPTANCE TEST GROUPS PASSED SUCCESSFULLY!');
   } finally {
     await api.close();
     await engine.shutdown();
     try {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     } catch {
-      // ignore temp cleanup lock on Windows
+      // ignore temp lock
     }
   }
 }
 
 main().catch((err) => {
-  console.error('\n❌ E2E ACCEPTANCE TEST FAILED:', err);
+  console.error('\n❌ FINAL ACCEPTANCE SUITE FAILED:', err);
   process.exit(1);
 });

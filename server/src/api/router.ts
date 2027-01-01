@@ -60,6 +60,8 @@ function sendJson(res: ServerResponse, status: number, body: unknown, maskFn?: (
     'Content-Type': 'application/json; charset=utf-8',
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'SAMEORIGIN',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'self'; frame-src http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline'; connect-src 'self'",
     'Cache-Control': 'no-store',
   });
   res.end(payload);
@@ -68,6 +70,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown, maskFn?: (
 export interface LocalApiServer {
   server: http.Server;
   token: string;
+  csrfToken: string;
   port: number;
   url: string;
   close: () => Promise<void>;
@@ -79,11 +82,13 @@ export async function startLocalApiServer(options: {
   uiDistDir?: string;
 }): Promise<LocalApiServer> {
   const { engine } = options;
-  const port = options.port ?? Number(process.env.VIBECI_PORT || 4177);
+  const requestedPort = options.port ?? Number(process.env.VIBECI_PORT || 4177);
   const token = loadOrCreateApiToken(engine.repo.dataDir);
+  const csrfToken = crypto.randomBytes(20).toString('hex');
   engine.credentials.registerSecretForMasking(token);
-  const sseClients = new Set<ServerResponse>();
+  engine.credentials.registerSecretForMasking(csrfToken);
 
+  const sseClients = new Set<ServerResponse>();
   const unsubscribe = engine.pipelines.subscribe((evt) => {
     const data = `data: ${engine.security.maskSecrets(JSON.stringify(evt))}\n\n`;
     for (const client of sseClients) {
@@ -96,28 +101,39 @@ export async function startLocalApiServer(options: {
   });
 
   const uiDistDir = options.uiDistDir ?? path.resolve(process.cwd(), 'ui', 'dist');
+  let boundPort = requestedPort;
 
-  const isAllowedLocalHost = (hostHeader: string | undefined): boolean => {
+  const isExactLocalAuthority = (hostHeader: string | undefined): boolean => {
     if (!hostHeader) return false;
-    return /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(hostHeader.trim());
+    const h = hostHeader.trim().toLowerCase();
+    return h === `127.0.0.1:${boundPort}` || h === `localhost:${boundPort}`;
   };
 
   const isAllowedLocalOrigin = (origin: string | undefined): boolean => {
-    if (!origin) return true;
-    return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin.trim());
+    if (origin === undefined) return true;
+    const o = origin.trim().toLowerCase();
+    // Explicitly reject Origin: null (sandboxed iframe / file:// / cross-origin redirect attack)
+    if (!o || o === 'null') return false;
+    // Allow exact server origin or dedicated Vite dev origin on 127.0.0.1:5177
+    return (
+      o === `http://127.0.0.1:${boundPort}` ||
+      o === `http://localhost:${boundPort}` ||
+      o === 'http://127.0.0.1:5177' ||
+      o === 'http://localhost:5177'
+    );
   };
 
   const server = http.createServer(async (req, res) => {
-    // 1. Strict Host header check (defeats DNS rebinding attacks against localhost)
-    if (!isAllowedLocalHost(req.headers.host)) {
-      sendJson(res, 403, { error: 'Forbidden: invalid Host header (DNS rebinding protection).' });
+    // 1. Exact Host header validation against bound authority (DNS rebinding defense)
+    if (!isExactLocalAuthority(req.headers.host)) {
+      sendJson(res, 403, { error: 'Forbidden: invalid Host header (exact local authority required).' });
       return;
     }
 
-    // 2. Strict Origin validation & loopback-only CORS
+    // 2. Strict Origin validation (rejects unexpected origins and Origin: null)
     const origin = req.headers.origin;
     if (!isAllowedLocalOrigin(origin)) {
-      sendJson(res, 403, { error: 'Forbidden cross-origin access to local VibeCI engine.' });
+      sendJson(res, 403, { error: 'Forbidden: unexpected or null Origin header.' });
       return;
     }
     if (origin) {
@@ -134,10 +150,10 @@ export async function startLocalApiServer(options: {
       return;
     }
 
-    const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+    const url = new URL(req.url ?? '/', `http://127.0.0.1:${boundPort}`);
     const pathname = url.pathname;
 
-    // Unauthenticated loopback health check
+    // Loopback health check
     if (pathname === '/api/health' && method === 'GET') {
       sendJson(res, 200, {
         status: 'ok',
@@ -151,7 +167,7 @@ export async function startLocalApiServer(options: {
       return;
     }
 
-    // Same-origin local dashboard bootstrap token handshake
+    // Same-origin local dashboard bootstrap handshake (issues auth token + per-session CSRF token)
     if (pathname === '/api/bootstrap' && method === 'GET') {
       const fetchSite = req.headers['sec-fetch-site'];
       if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
@@ -160,19 +176,22 @@ export async function startLocalApiServer(options: {
       }
       sendJson(res, 200, {
         token,
+        csrfToken,
         dataDir: engine.repo.dataDir,
         mcpCommand: `node "${path.resolve(process.cwd(), 'server', 'dist', 'mcp', 'mcpServer.js')}"`,
         runtimeInfo: {
           nodeVersion: process.version,
           sandboxAvailable: engine.processManager.sandboxAvailable,
           credentialBackend: engine.credentials.backendType,
+          credentialSecurityNote: engine.credentials.securityNote,
           dbIntegrity: engine.dbIntegrity,
+          migrationBackupPath: engine.repo.migrationBackupPath,
         },
       });
       return;
     }
 
-    // 3. Authenticate ALL /api/* requests + CSRF check on state-changing requests
+    // 3. Authenticate ALL /api/* requests + per-session CSRF validation + rate limiting
     if (pathname.startsWith('/api/')) {
       const provided = String(req.headers['x-vibeci-token'] || url.searchParams.get('token') || '');
       if (provided !== token) {
@@ -181,17 +200,23 @@ export async function startLocalApiServer(options: {
       }
 
       if (method !== 'GET' && method !== 'HEAD') {
-        const csrfHeader = req.headers['x-vibeci-csrf'];
-        if (csrfHeader !== '1') {
-          sendJson(res, 403, { error: 'Forbidden: missing X-VibeCI-CSRF protection header on state-changing request.' });
+        const providedCsrf = String(req.headers['x-vibeci-csrf'] || '');
+        if (providedCsrf !== csrfToken) {
+          sendJson(res, 403, { error: 'Forbidden: missing or invalid per-session X-VibeCI-CSRF token.' });
           return;
         }
+      }
+
+      try {
+        engine.concurrency.checkThrottle('http:api', 300, 60_000);
+      } catch (err) {
+        sendJson(res, 429, { error: (err as Error).message });
+        return;
       }
 
       const mask = (s: string) => engine.security.maskSecrets(s);
 
       try {
-        // Authenticated SSE live pipeline stream
         if (pathname === '/api/events' && method === 'GET') {
           res.writeHead(200, {
             'Content-Type': 'text/event-stream',
@@ -204,21 +229,19 @@ export async function startLocalApiServer(options: {
           return;
         }
 
-        // Dashboard summary
         if (pathname === '/api/dashboard' && method === 'GET') {
           sendJson(res, 200, await engine.getDashboardSummary(), mask);
           return;
         }
 
-        // Database backup
         if (pathname === '/api/system/backup' && method === 'POST') {
           const backupPath = await engine.repo.backup('user');
-          await engine.repo.insertAudit('user', 'database.backup', null, 'succeeded', `Created SQLite backup at ${backupPath}`);
-          sendJson(res, 200, { backupPath }, mask);
+          const integrity = await engine.repo.integrityCheck();
+          await engine.repo.insertAudit('user', 'database.backup', null, 'succeeded', `Backup created at ${backupPath}; full integrity=${integrity}`);
+          sendJson(res, 200, { backupPath, integrity }, mask);
           return;
         }
 
-        // Projects
         if (pathname === '/api/projects' && method === 'GET') {
           sendJson(res, 200, { projects: await engine.projects.listProjects() }, mask);
           return;
@@ -280,12 +303,14 @@ export async function startLocalApiServer(options: {
           }
           if (sub === 'pipeline/run' && method === 'POST') {
             const body = await readJsonBody(req);
-            const run = await engine.pipelines.runPipeline({
-              projectId,
-              trigger: 'manual',
-              approveInstall: Boolean(body.approveInstall),
-              stageFilter: Array.isArray(body.stageFilter) ? (body.stageFilter as never) : undefined,
-            });
+            const run = await engine.concurrency.withProjectLock(projectId, 'pipeline', () =>
+              engine.pipelines.runPipeline({
+                projectId,
+                trigger: 'manual',
+                approveInstall: Boolean(body.approveInstall),
+                stageFilter: Array.isArray(body.stageFilter) ? (body.stageFilter as never) : undefined,
+              })
+            );
             return sendJson(res, 200, { run }, mask);
           }
           if (sub === 'preview/start' && method === 'POST') {
@@ -342,12 +367,14 @@ export async function startLocalApiServer(options: {
           }
           if (sub === 'deployment/execute' && method === 'POST') {
             const body = await readJsonBody(req);
-            const result = await engine.deployments.executeLocalDeployment({
-              projectId,
-              approvedByUser: Boolean(body.approvedByUser),
-              version: body.version ? String(body.version) : undefined,
-              target: body.target ? String(body.target) : undefined,
-            });
+            const result = await engine.concurrency.withProjectLock(projectId, 'deployment', () =>
+              engine.deployments.executeLocalDeployment({
+                projectId,
+                approvedByUser: Boolean(body.approvedByUser),
+                version: body.version ? String(body.version) : undefined,
+                target: body.target ? String(body.target) : undefined,
+              })
+            );
             return sendJson(res, 200, result, mask);
           }
           if (sub === 'deployments' && method === 'GET') {
@@ -361,12 +388,14 @@ export async function startLocalApiServer(options: {
           }
           if (sub === 'rollback' && method === 'POST') {
             const body = await readJsonBody(req);
-            const result = await engine.rollbacks.rollbackToRelease({
-              projectId,
-              targetReleaseId: body.targetReleaseId ? String(body.targetReleaseId) : undefined,
-              approvedByUser: Boolean(body.approvedByUser),
-              acknowledgeDatabaseNotRolledBack: Boolean(body.acknowledgeDatabaseNotRolledBack),
-            });
+            const result = await engine.concurrency.withProjectLock(projectId, 'rollback', () =>
+              engine.rollbacks.rollbackToRelease({
+                projectId,
+                targetReleaseId: body.targetReleaseId ? String(body.targetReleaseId) : undefined,
+                approvedByUser: Boolean(body.approvedByUser),
+                acknowledgeDatabaseNotRolledBack: Boolean(body.acknowledgeDatabaseNotRolledBack),
+              })
+            );
             return sendJson(res, 200, result, mask);
           }
           if (sub === 'security/scan' && method === 'POST') {
@@ -405,14 +434,12 @@ export async function startLocalApiServer(options: {
           }
         }
 
-        // Pipeline cancel
         const cancelMatch = pathname.match(/^\/api\/pipeline\/runs\/([^/]+)\/cancel$/);
         if (cancelMatch && method === 'POST') {
           await engine.pipelines.cancelRun(decodeURIComponent(cancelMatch[1]));
           return sendJson(res, 200, { ok: true });
         }
 
-        // Fix apply / revert / reject
         const fixActionMatch = pathname.match(/^\/api\/fixes\/([^/]+)\/(apply|revert|reject)$/);
         if (fixActionMatch && method === 'POST') {
           const proposalId = decodeURIComponent(fixActionMatch[1]);
@@ -437,14 +464,12 @@ export async function startLocalApiServer(options: {
           return sendJson(res, 200, resApply, mask);
         }
 
-        // Release health check
         const relHealthMatch = pathname.match(/^\/api\/releases\/([^/]+)\/health$/);
         if (relHealthMatch && method === 'GET') {
           const h = await engine.deployments.checkReleaseHealth(decodeURIComponent(relHealthMatch[1]));
           return sendJson(res, 200, h, mask);
         }
 
-        // AI Provider configs
         if (pathname === '/api/ai/configs' && method === 'GET') {
           return sendJson(res, 200, { configs: await engine.ai.listConfigs() }, mask);
         }
@@ -456,6 +481,7 @@ export async function startLocalApiServer(options: {
             model: String(body.model ?? 'llama3.2'),
             endpoint: String(body.endpoint ?? 'http://127.0.0.1:11434'),
             apiKey: body.apiKey ? String(body.apiKey) : undefined,
+            storageMode: body.storageMode === 'session_only' ? 'session_only' : 'os_vault',
             allowCodeSnippets: Boolean(body.allowCodeSnippets),
             allowLogs: body.allowLogs !== false,
             isActive: body.isActive !== false,
@@ -468,7 +494,6 @@ export async function startLocalApiServer(options: {
           return sendJson(res, 200, result, mask);
         }
 
-        // Local MCP invoke bridge (authenticated)
         if (pathname === '/api/mcp/call' && method === 'POST') {
           const body = await readJsonBody(req);
           const result = await handleMcpToolCall(
@@ -479,7 +504,6 @@ export async function startLocalApiServer(options: {
           return sendJson(res, 200, { result }, mask);
         }
 
-        // Audit logs
         if (pathname === '/api/audit-logs' && method === 'GET') {
           return sendJson(res, 200, { logs: await engine.getAuditLogs(120) }, mask);
         }
@@ -487,13 +511,20 @@ export async function startLocalApiServer(options: {
         sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
       } catch (err) {
         const msg = engine.security.maskSecrets((err as Error).message || 'Internal error');
-        const status = msg.startsWith('Permission denied') || msg.startsWith('Security violation') ? 403 : 400;
+        const status =
+          msg.startsWith('Permission denied') || msg.startsWith('Security violation')
+            ? 403
+            : msg.startsWith('Concurrency conflict') || msg.startsWith('Patch conflict')
+            ? 409
+            : msg.startsWith('Throttled')
+            ? 429
+            : 400;
         sendJson(res, status, { error: msg });
       }
       return;
     }
 
-    // Serve static React dashboard UI from ui/dist
+    // Serve static React dashboard UI from ui/dist with CSP headers
     if (fs.existsSync(uiDistDir)) {
       const requested = pathname === '/' ? '/index.html' : pathname;
       const safeRel = path.normalize(requested).replace(/^(\.\.[/\\])+/, '');
@@ -503,7 +534,13 @@ export async function startLocalApiServer(options: {
       }
       if (fs.existsSync(filePath)) {
         const ext = path.extname(filePath).toLowerCase();
-        res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream' });
+        res.writeHead(200, {
+          'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'SAMEORIGIN',
+          'Referrer-Policy': 'no-referrer',
+          'Content-Security-Policy': "default-src 'self'; frame-src http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline'; connect-src 'self'",
+        });
         fs.createReadStream(filePath).pipe(res);
         return;
       }
@@ -515,17 +552,18 @@ export async function startLocalApiServer(options: {
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => resolve());
+    server.listen(requestedPort, '127.0.0.1', () => resolve());
   });
 
   const addr = server.address();
-  const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+  boundPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
 
   return {
     server,
     token,
-    port: actualPort,
-    url: `http://127.0.0.1:${actualPort}`,
+    csrfToken,
+    port: boundPort,
+    url: `http://127.0.0.1:${boundPort}`,
     close: async () => {
       unsubscribe();
       for (const c of sseClients) c.end();

@@ -115,6 +115,10 @@ export async function handleMcpToolCall(
   toolName: string,
   args: Record<string, unknown>
 ): Promise<unknown> {
+  // Central throttling enforced inside shared engine across HTTP + all MCP clients
+  engine.concurrency.checkThrottle(`mcp:${toolName}`, 30, 60_000);
+  engine.concurrency.checkThrottle('mcp:global', 60, 60_000);
+
   switch (toolName) {
     case 'inspect_project': {
       const pid = typeof args.projectId === 'string' && args.projectId.trim() ? args.projectId.trim() : null;
@@ -144,20 +148,28 @@ export async function handleMcpToolCall(
     case 'get_deployment_preview':
       return await engine.deployments.buildDeploymentReview(requireString(args, 'projectId'));
     case 'request_build':
-    case 'run_build':
-      return await engine.pipelines.runPipeline({
-        projectId: requireString(args, 'projectId'),
-        trigger: 'mcp',
-        stageFilter: ['readiness', 'typecheck', 'lint', 'build'],
-      });
+    case 'run_build': {
+      const projectId = requireString(args, 'projectId');
+      return await engine.concurrency.withProjectLock(projectId, 'pipeline', () =>
+        engine.pipelines.runPipeline({
+          projectId,
+          trigger: 'mcp',
+          stageFilter: ['readiness', 'typecheck', 'lint', 'build'],
+        })
+      );
+    }
     case 'request_test':
     case 'run_tests':
-    case 'validate_code_changes':
-      return await engine.pipelines.runPipeline({
-        projectId: requireString(args, 'projectId'),
-        trigger: 'mcp',
-        stageFilter: ['test', 'security'],
-      });
+    case 'validate_code_changes': {
+      const projectId = requireString(args, 'projectId');
+      return await engine.concurrency.withProjectLock(projectId, 'pipeline', () =>
+        engine.pipelines.runPipeline({
+          projectId,
+          trigger: 'mcp',
+          stageFilter: ['test', 'security'],
+        })
+      );
+    }
     case 'propose_code_fix':
       return await engine.ai.proposeFix({
         projectId: requireString(args, 'projectId'),
@@ -210,7 +222,12 @@ export async function startStdioMcpServer(dataDir?: string): Promise<void> {
 
   process.stderr.write('[vibeci-mcp] Ready on stdio (shared VibeCiEngine service layer)\n');
 
-  rl.on('line', async (line) => {
+  let lineQueue = Promise.resolve();
+  rl.on('line', (line) => {
+    lineQueue = lineQueue.then(() => handleLine(line));
+  });
+
+  const handleLine = async (line: string) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     let req: JsonRpcRequest;
@@ -238,7 +255,6 @@ export async function startStdioMcpServer(dataDir?: string): Promise<void> {
       } else if (req.method === 'tools/list') {
         send({ jsonrpc: '2.0', id, result: { tools: TOOL_DEFINITIONS } });
       } else if (req.method === 'tools/call') {
-        // Basic rate limiting: max 60 tool calls per minute
         const now = Date.now();
         while (callTimestamps.length > 0 && now - callTimestamps[0] > 60_000) callTimestamps.shift();
         if (callTimestamps.length >= 60) {
@@ -265,10 +281,10 @@ export async function startStdioMcpServer(dataDir?: string): Promise<void> {
         send({ jsonrpc: '2.0', id, error: { code: -32000, message: msg } });
       }
     }
-  });
+  };
 
   rl.on('close', () => {
-    void engine.shutdown().finally(() => process.exit(0));
+    void lineQueue.finally(() => engine.shutdown().finally(() => process.exit(0)));
   });
 }
 

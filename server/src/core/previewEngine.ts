@@ -180,8 +180,8 @@ export class PreviewEngine {
 
     await this.repo.run(
       `INSERT INTO preview_sessions (id, project_id, status, execution_mode, frontend_url, backend_url,
-        frontend_pid, backend_pid, isolated_db_path, started_at)
-       VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`,
+        frontend_pid, backend_pid, frontend_creation_time, backend_creation_time, isolated_db_path, started_at)
+       VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sessionId,
         projectId,
@@ -190,6 +190,8 @@ export class PreviewEngine {
         active.backendUrl ?? null,
         active.frontendHandle?.pid ?? null,
         active.backendHandle?.pid ?? null,
+        active.frontendHandle?.creationTime ?? null,
+        active.backendHandle?.creationTime ?? null,
         isolatedDbPath ?? null,
         active.startedAt,
       ]
@@ -352,8 +354,12 @@ export class PreviewEngine {
     if (active.backendHandle) await active.backendHandle.stop();
     if (active.frontendHandle) await active.frontendHandle.stop();
 
-    // Clean up temporary isolated SQLite database after preview termination
-    if (active.isolatedDbPath && fs.existsSync(active.isolatedDbPath)) {
+    // Verify processes are actually stopped before deleting temporary SQLite database
+    const stillRunning =
+      (active.backendHandle && active.backendHandle.isRunning()) ||
+      (active.frontendHandle && active.frontendHandle.isRunning());
+
+    if (!stillRunning && active.isolatedDbPath && fs.existsSync(active.isolatedDbPath)) {
       for (const suffix of ['', '-wal', '-shm']) {
         const f = active.isolatedDbPath + suffix;
         if (fs.existsSync(f)) {

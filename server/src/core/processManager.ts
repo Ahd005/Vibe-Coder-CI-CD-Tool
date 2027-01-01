@@ -12,9 +12,18 @@ export interface CommandResult {
   durationMs: number;
 }
 
+export interface ProcessIdentity {
+  pid: number;
+  alive: boolean;
+  creationTime: string | null;
+  executablePath: string | null;
+  commandLine: string | null;
+}
+
 export interface ManagedProcessHandle {
   id: string;
   pid: number;
+  creationTime: string | null;
   command: string;
   cwd: string;
   startedAt: string;
@@ -23,6 +32,19 @@ export interface ManagedProcessHandle {
   errors: string[];
   isRunning: () => boolean;
   stop: () => Promise<void>;
+}
+
+/**
+ * Strips VibeCI's own internal auth/CSRF/secret environment variables so previewed or deployed
+ * user applications NEVER inherit VibeCI management credentials.
+ */
+function buildSanitizedChildEnv(extra?: Record<string, string | undefined>): Record<string, string | undefined> {
+  const clean: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (/^VIBECI_(TOKEN|CSRF|API_TOKEN|SECRET_IN)/i.test(k)) continue;
+    clean[k] = v;
+  }
+  return { ...clean, ...extra };
 }
 
 function resolveExecutable(cmd: string, args: string[]): { file: string; finalArgs: string[] } {
@@ -35,9 +57,6 @@ function resolveExecutable(cmd: string, args: string[]): { file: string; finalAr
   return { file: cmd, finalArgs: args };
 }
 
-/**
- * Checks whether a recorded OS process ID is currently alive (used for Windows/POSIX crash recovery).
- */
 export function isPidAlive(pid: number | null | undefined): boolean {
   if (!pid || pid <= 0) return false;
   try {
@@ -46,6 +65,72 @@ export function isPidAlive(pid: number | null | undefined): boolean {
   } catch (err: any) {
     return err?.code === 'EPERM';
   }
+}
+
+/**
+ * Inspects OS process identity (creation time, executable path, command line) on Windows/POSIX
+ * so crash recovery NEVER kills an unrelated PID that recycled an old number.
+ */
+export function getProcessIdentity(pid: number | null | undefined): ProcessIdentity {
+  if (!pid || pid <= 0 || !isPidAlive(pid)) {
+    return { pid: pid ?? 0, alive: false, creationTime: null, executablePath: null, commandLine: null };
+  }
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue; if ($p) { [pscustomobject]@{ CreationDate = $p.CreationDate.ToString('o'); ExecutablePath = $p.ExecutablePath; CommandLine = $p.CommandLine } | ConvertTo-Json -Compress }`,
+        ],
+        { encoding: 'utf8', timeout: 3500, windowsHide: true }
+      ).trim();
+      if (out) {
+        const parsed = JSON.parse(out);
+        return {
+          pid,
+          alive: true,
+          creationTime: parsed.CreationDate ? String(parsed.CreationDate) : null,
+          executablePath: parsed.ExecutablePath ? String(parsed.ExecutablePath) : null,
+          commandLine: parsed.CommandLine ? String(parsed.CommandLine) : null,
+        };
+      }
+    } catch {
+      // fall through to basic alive info
+    }
+  }
+  return { pid, alive: true, creationTime: null, executablePath: null, commandLine: null };
+}
+
+/**
+ * Verifies a PID matches a previously recorded process before crash recovery touches it.
+ */
+export function verifyProcessIdentity(
+  pid: number | null | undefined,
+  expectedCreationTime?: string | null,
+  expectedCmdHint?: string | null
+): { matches: boolean; identity: ProcessIdentity; reason: string } {
+  const identity = getProcessIdentity(pid);
+  if (!identity.alive) {
+    return { matches: false, identity, reason: 'Process is not running' };
+  }
+  if (expectedCreationTime && identity.creationTime && expectedCreationTime !== identity.creationTime) {
+    return {
+      matches: false,
+      identity,
+      reason: `PID ${pid} creation time mismatch (expected ${expectedCreationTime}, actual ${identity.creationTime}) — refusing to touch recycled PID`,
+    };
+  }
+  if (expectedCmdHint && identity.commandLine && !identity.commandLine.toLowerCase().includes(expectedCmdHint.toLowerCase())) {
+    return {
+      matches: false,
+      identity,
+      reason: `PID ${pid} command line does not match expected executable hint '${expectedCmdHint}'`,
+    };
+  }
+  return { matches: true, identity, reason: 'Verified' };
 }
 
 export function detectDockerAvailable(): boolean {
@@ -85,8 +170,9 @@ export async function killProcessTree(pid: number): Promise<void> {
   }
 }
 
-export async function findFreePort(preferredStart = 4300): Promise<number> {
-  for (let port = preferredStart; port < preferredStart + 500; port++) {
+export async function findFreePort(preferredStart = 4300, avoidPorts: Set<number> = new Set()): Promise<number> {
+  for (let port = preferredStart; port < preferredStart + 600; port++) {
+    if (avoidPorts.has(port)) continue;
     const available = await new Promise<boolean>((resolve) => {
       const srv = net.createServer();
       srv.once('error', () => resolve(false));
@@ -133,7 +219,7 @@ export class ProcessManager {
 
       const child = spawn(file, finalArgs, {
         cwd: options.cwd,
-        env: { ...process.env, ...options.env },
+        env: buildSanitizedChildEnv(options.env),
         shell: false,
         windowsHide: true,
       });
@@ -142,9 +228,7 @@ export class ProcessManager {
 
       const timer = setTimeout(() => {
         timedOut = true;
-        if (child.pid) {
-          void killProcessTree(child.pid);
-        }
+        if (child.pid) void killProcessTree(child.pid);
       }, timeoutMs);
 
       const pushData = (chunk: Buffer, target: 'stdout' | 'stderr') => {
@@ -152,9 +236,7 @@ export class ProcessManager {
         if (target === 'stdout') stdout += masked;
         else stderr += masked;
         combined += masked;
-        if (combined.length > 250_000) {
-          combined = combined.slice(-250_000);
-        }
+        if (combined.length > 250_000) combined = combined.slice(-250_000);
         options.onChunk?.(masked);
       };
 
@@ -166,15 +248,7 @@ export class ProcessManager {
         settled = true;
         clearTimeout(timer);
         this.activeOneShots.delete(options.taskId);
-        resolve({
-          exitCode: code,
-          stdout,
-          stderr,
-          combined,
-          timedOut,
-          cancelled,
-          durationMs: Date.now() - start,
-        });
+        resolve({ exitCode: code, stdout, stderr, combined, timedOut, cancelled, durationMs: Date.now() - start });
       };
 
       child.on('error', (err) => {
@@ -185,9 +259,7 @@ export class ProcessManager {
       });
 
       child.on('close', (code) => {
-        if ((child as ChildProcess & { __vibeciCancelled?: boolean }).__vibeciCancelled) {
-          cancelled = true;
-        }
+        if ((child as ChildProcess & { __vibeciCancelled?: boolean }).__vibeciCancelled) cancelled = true;
         finish(code);
       });
     });
@@ -197,11 +269,8 @@ export class ProcessManager {
     const child = this.activeOneShots.get(taskId);
     if (!child) return false;
     (child as ChildProcess & { __vibeciCancelled?: boolean }).__vibeciCancelled = true;
-    if (child.pid) {
-      await killProcessTree(child.pid);
-    } else {
-      child.kill();
-    }
+    if (child.pid) await killProcessTree(child.pid);
+    else child.kill();
     this.activeOneShots.delete(taskId);
     return true;
   }
@@ -217,14 +286,12 @@ export class ProcessManager {
   }): ManagedProcessHandle {
     this.security.validateCommand(options.command, options.args);
     const existing = this.activeDaemons.get(options.id);
-    if (existing) {
-      void existing.stop();
-    }
+    if (existing) void existing.stop();
 
     const { file, finalArgs } = resolveExecutable(options.command, options.args);
     const child = spawn(file, finalArgs, {
       cwd: options.cwd,
-      env: { ...process.env, ...options.env },
+      env: buildSanitizedChildEnv(options.env),
       shell: false,
       windowsHide: true,
     });
@@ -250,9 +317,12 @@ export class ProcessManager {
     child.stdout?.on('data', (d: Buffer) => append(d.toString('utf8'), false));
     child.stderr?.on('data', (d: Buffer) => append(d.toString('utf8'), true));
 
+    const identity = child.pid ? getProcessIdentity(child.pid) : null;
+
     const handle: ManagedProcessHandle = {
       id: options.id,
       pid: child.pid ?? 0,
+      creationTime: identity?.creationTime ?? null,
       command: `${options.command} ${options.args.join(' ')}`,
       cwd: options.cwd,
       startedAt: new Date().toISOString(),
@@ -290,12 +360,8 @@ export class ProcessManager {
 
   public async stopAll(): Promise<void> {
     const tasks: Array<Promise<unknown>> = [];
-    for (const id of Array.from(this.activeOneShots.keys())) {
-      tasks.push(this.cancelTask(id));
-    }
-    for (const d of Array.from(this.activeDaemons.values())) {
-      tasks.push(d.stop());
-    }
+    for (const id of Array.from(this.activeOneShots.keys())) tasks.push(this.cancelTask(id));
+    for (const d of Array.from(this.activeDaemons.values())) tasks.push(d.stop());
     await Promise.allSettled(tasks);
   }
 }

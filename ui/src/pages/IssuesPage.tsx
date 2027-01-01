@@ -64,8 +64,8 @@ export function IssuesPage({
             <p style={{ margin: 0 }}>{iss.description}</p>
             <div className="grid-2" style={{ fontSize: 13 }}>
               <div>
-                <div className="muted"><strong>Observed Fact:</strong> {iss.observedFact || iss.description}</div>
-                <div className="muted" style={{ marginTop: 4 }}><strong>Root Cause Analysis:</strong> {iss.rootCause}</div>
+                <div className="muted"><strong>Observed Fact (Evidence):</strong> {iss.observedFact || iss.description}</div>
+                <div className="muted" style={{ marginTop: 4 }}><strong>AI / Diagnostic Hypothesis (Verify):</strong> {iss.aiHypothesis || iss.rootCause}</div>
                 <div className="muted" style={{ marginTop: 4 }}><strong>Production Impact:</strong> {iss.productionImpact}</div>
               </div>
               <div>

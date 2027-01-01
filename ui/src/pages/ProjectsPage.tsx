@@ -222,6 +222,18 @@ export function ProjectsPage({
         <div className="card">
           <h2>Architecture Inspection — {activeProject.name}</h2>
           <p style={{ margin: 0 }}>{analysis.architectureSummary}</p>
+          <div className="row">
+            {(analysis.frameworkSupport ?? []).map((fw: any) => (
+              <span key={fw.name} className={`pill ${fw.supportLevel === 'first_class' ? 'pill-ok' : 'pill-warn'}`} title={fw.note}>
+                {fw.name} · {fw.supportLevel === 'first_class' ? 'First-Class Supported' : 'Detected Only'}
+              </span>
+            ))}
+            {(analysis.databaseIsolationSupport ?? []).map((db: any) => (
+              <span key={db.database} className={`pill ${db.ready ? 'pill-ok' : 'pill-warn'}`} title={db.note}>
+                DB: {db.database} ({db.ready ? 'Isolated Ready' : 'Not Configured / External'})
+              </span>
+            ))}
+          </div>
           <div className="grid-2">
             <div>
               <h3>Detected Pipeline Commands</h3>

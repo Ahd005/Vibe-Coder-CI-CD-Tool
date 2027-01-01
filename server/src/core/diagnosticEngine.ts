@@ -16,27 +16,26 @@ export class DiagnosticEngine {
       [
         `You are debugging my ${stack} application.`,
         '',
-        `The CI/CD tool (VibeCI) detected the following real issue [${issue.severity}] ${issue.id} (${issue.category}):`,
-        issue.observedFact || issue.description,
-        '',
-        `Affected file / location:`,
-        location,
+        `=== OBSERVED FACTS (verified CI/CD evidence) ===`,
+        `Issue: [${issue.severity}] ${issue.id} (${issue.category})`,
+        `Affected file / location: ${location}`,
         ...(issue.symbol ? [`Symbol / Code: ${issue.symbol}`] : []),
+        `Actual masked error: ${issue.observedFact || issue.description}`,
+        `Reproduction: ${issue.reproductionSteps}`,
         '',
-        `Probable root cause (analysis):`,
-        issue.rootCause,
+        `=== PROBABLE ROOT CAUSE (hypothesis, verify before editing) ===`,
+        issue.aiHypothesis || issue.rootCause,
         '',
-        `Expected correction:`,
+        `=== SUGGESTED MINIMAL FIX ===`,
         issue.recommendedSolution,
         '',
-        `Please make the smallest safe correction.`,
-        `Do not rewrite unrelated components or remove existing application functionality.`,
-        `Do not hardcode secrets or credentials.`,
-        `Explain the files you intend to modify.`,
-        `Verification command / acceptance condition:`,
-        issue.verificationProcedure,
-        '',
-        `Return a summary of changes and any remaining errors.`,
+        `=== INSTRUCTIONS & ACCEPTANCE CRITERIA ===`,
+        `- Make the smallest safe correction.`,
+        `- Do not rewrite unrelated project files or remove existing application functionality.`,
+        `- Do not introduce hardcoded secrets or credentials.`,
+        `- Explain the files you intend to modify.`,
+        `- Verification command: ${issue.verificationProcedure}`,
+        `- Acceptance criteria: verification command exits with code 0 and introduces zero new errors.`,
       ].join('\n')
     );
   }
@@ -73,6 +72,7 @@ export class DiagnosticEngine {
       line: r.line_num != null ? Number(r.line_num) : null,
       symbol: r.symbol ? String(r.symbol) : null,
       observedFact: String(r.observed_fact || r.description || ''),
+      aiHypothesis: String(r.ai_hypothesis || r.root_cause || ''),
       description: String(r.description),
       reproductionSteps: String(r.reproduction_steps),
       rootCause: String(r.root_cause),
@@ -100,15 +100,16 @@ export class DiagnosticEngine {
     const id = `ISS-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
     const createdAt = new Date().toISOString();
     const maskedFact = this.security.maskSecrets(issue.observedFact);
+    const maskedHyp = this.security.maskSecrets(issue.aiHypothesis);
     const maskedDesc = this.security.maskSecrets(issue.description);
     const maskedRoot = this.security.maskSecrets(issue.rootCause);
     const maskedFix = this.security.maskSecrets(issue.suggestedFix);
 
     await this.repo.run(
       `INSERT INTO issues (id, project_id, run_id, severity, category, file_path, line_num, symbol,
-        observed_fact, description, reproduction_steps, root_cause, production_impact, recommended_solution,
-        suggested_fix, verification_procedure, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
+        observed_fact, ai_hypothesis, description, reproduction_steps, root_cause, production_impact,
+        recommended_solution, suggested_fix, verification_procedure, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
       [
         id,
         issue.projectId,
@@ -119,6 +120,7 @@ export class DiagnosticEngine {
         issue.line ?? null,
         issue.symbol ?? null,
         maskedFact,
+        maskedHyp,
         maskedDesc,
         issue.reproductionSteps,
         maskedRoot,
@@ -134,6 +136,7 @@ export class DiagnosticEngine {
       ...issue,
       id,
       observedFact: maskedFact,
+      aiHypothesis: maskedHyp,
       description: maskedDesc,
       rootCause: maskedRoot,
       suggestedFix: maskedFix,
@@ -152,6 +155,7 @@ export class DiagnosticEngine {
     const tsRegex = /([^\s(]+\.(?:ts|tsx|js|jsx))\((\d+),\d+\):\s*error\s+(TS\d+):\s*(.+)/g;
     let m: RegExpExecArray | null;
     while ((m = tsRegex.exec(logs)) !== null && created.length < 8) {
+      const hyp = `Compiler diagnostic ${m[3]} at ${m[1]}:${m[2]} suggests a type signature or import mismatch.`;
       created.push(
         await this.recordIssue({
           projectId,
@@ -162,9 +166,10 @@ export class DiagnosticEngine {
           line: Number(m[2]),
           symbol: m[3],
           observedFact: `${m[1]}(${m[2]}): error ${m[3]}: ${m[4].trim()}`,
+          aiHypothesis: hyp,
           description: `${m[3]}: ${m[4].trim()}`,
           reproductionSteps: `Run "${stage.commandDescription}" inside the project directory.`,
-          rootCause: `Detected compiler diagnostic ${m[3]} at ${m[1]}:${m[2]} (type or symbol mismatch).`,
+          rootCause: hyp,
           productionImpact: 'Application cannot compile into a deployable build artifact.',
           recommendedSolution: `Update ${m[1]} near line ${m[2]} to satisfy ${m[3]} (${m[4].trim()}).`,
           suggestedFix: `Inspect line ${m[2]} in ${m[1]} and align types/imports with expected signatures.`,
@@ -200,6 +205,7 @@ export class DiagnosticEngine {
             .slice(-6)
             .join(' | ');
 
+      const hyp = `Hypothesis (verify before editing): failing check or logic bug near ${fileLineMatch ? `${fileLineMatch[1]}:${fileLineMatch[2]}` : stage.name}.`;
       created.push(
         await this.recordIssue({
           projectId,
@@ -209,10 +215,11 @@ export class DiagnosticEngine {
           filePath: fileLineMatch ? fileLineMatch[1].replace(/\\/g, '/') : null,
           line: fileLineMatch ? Number(fileLineMatch[2]) : null,
           symbol: null,
-          observedFact: `Command "${stage.commandDescription}" exited with code ${stage.exitCode ?? 'unknown'}. Output excerpt: ${detail.slice(0, 320)}`,
+          observedFact: `Command "${stage.commandDescription}" exited with code ${stage.exitCode ?? 'unknown'}. Observed output: ${detail.slice(0, 320)}`,
+          aiHypothesis: hyp,
           description: `${stage.name} failed (exit code ${stage.exitCode ?? 'unknown'}): ${detail.slice(0, 260)}`,
           reproductionSteps: `Execute "${stage.commandDescription}" in the connected project.`,
-          rootCause: `Hypothesis based on observed stderr/stdout: failing check or assertion in ${fileLineMatch ? `${fileLineMatch[1]}:${fileLineMatch[2]}` : stage.name}.`,
+          rootCause: hyp,
           productionImpact:
             stage.stageType === 'test'
               ? 'Broken application behavior or regression may reach users if deployed.'
@@ -223,7 +230,7 @@ export class DiagnosticEngine {
           suggestedFix: fileLineMatch
             ? `Fix the defect referenced at ${fileLineMatch[1]}:${fileLineMatch[2]} so "${stage.commandDescription}" exits with code 0.`
             : `Resolve the error reported in "${stage.name}" and re-run the pipeline.`,
-          verificationProcedure: `Run "${stage.commandDescription}" (or re-run VibeCI pipeline) and confirm exit code 0.`,
+          verificationProcedure: `Run "${stage.commandDescription}" and confirm exit code 0.`,
         })
       );
     }
@@ -234,6 +241,7 @@ export class DiagnosticEngine {
   public async recordSecretFindings(projectId: string, runId: string | null, findings: SecretFinding[]): Promise<DiagnosticIssue[]> {
     const out: DiagnosticIssue[] = [];
     for (const f of findings.slice(0, 20)) {
+      const hyp = `Hardcoded credential pattern at ${f.filePath}:${f.line} appears to expose a secret in source code.`;
       out.push(
         await this.recordIssue({
           projectId,
@@ -244,12 +252,13 @@ export class DiagnosticEngine {
           line: f.line,
           symbol: f.rule,
           observedFact: `Secret scanner matched rule "${f.rule}" at ${f.filePath}:${f.line} (${f.snippet})`,
+          aiHypothesis: hyp,
           description: `Potential ${f.rule} detected in ${f.filePath}:${f.line}`,
           reproductionSteps: `Run VibeCI Security Scan on ${f.filePath}.`,
-          rootCause: `Hardcoded credential pattern detected at line ${f.line} (value redacted).`,
+          rootCause: hyp,
           productionImpact: 'Committed secrets can compromise APIs, databases, and third-party accounts.',
           recommendedSolution: 'Remove the hardcoded secret, move it to a local environment variable or OS credential store, and rotate the exposed credential.',
-          suggestedFix: `Replace the hardcoded value in ${f.filePath}:${f.line} with process.env.<SECRET_NAME> and add .env to .gitignore.`,
+          suggestedFix: `Replace the hardcoded value in ${f.filePath}:${f.line} with process.env.<SECRET_NAME> and ensure .env is in .gitignore.`,
           verificationProcedure: 'Re-run VibeCI Security Scan and confirm 0 exposed secret findings.',
         })
       );
@@ -269,6 +278,7 @@ export class DiagnosticEngine {
       api: 'API Integration Error',
       database: 'Database Connectivity Error',
     };
+    const hyp = `Hypothesis: unhandled exception or misconfigured handler in ${params.source}${params.endpoint ? ` (${params.endpoint})` : ''}.`;
     return await this.recordIssue({
       projectId: params.projectId,
       runId: null,
@@ -278,9 +288,10 @@ export class DiagnosticEngine {
       line: null,
       symbol: null,
       observedFact: `Live Preview observed ${params.source} failure at ${params.endpoint ?? params.source}: ${params.message.slice(0, 320)}`,
+      aiHypothesis: hyp,
       description: params.message.slice(0, 300),
       reproductionSteps: `Start Live Preview in VibeCI and inspect ${params.endpoint ?? params.source}.`,
-      rootCause: `Observed runtime failure in ${params.source} handler or connection.`,
+      rootCause: hyp,
       productionImpact: 'Users will encounter runtime failures or broken pages in production.',
       recommendedSolution: `Inspect the ${params.source} handler/logs and fix the failing route or database operation.`,
       suggestedFix: `Repair the ${params.source} error reported during Live Preview health checks.`,

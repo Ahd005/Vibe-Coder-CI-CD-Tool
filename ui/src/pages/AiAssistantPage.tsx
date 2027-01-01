@@ -23,6 +23,7 @@ export function AiAssistantPage({
   const [model, setModel] = useState(activeCfg?.model ?? 'llama3.2');
   const [endpoint, setEndpoint] = useState(activeCfg?.endpoint ?? 'http://127.0.0.1:11434');
   const [apiKey, setApiKey] = useState('');
+  const [storageMode, setStorageMode] = useState<'os_vault' | 'session_only'>(activeCfg?.storageMode ?? 'os_vault');
   const [allowLogs, setAllowLogs] = useState(activeCfg?.allowLogs ?? true);
   const [allowCodeSnippets, setAllowCodeSnippets] = useState(activeCfg?.allowCodeSnippets ?? false);
   const [diagnosis, setDiagnosis] = useState<string>('');
@@ -34,7 +35,7 @@ export function AiAssistantPage({
     try {
       await apiRequest('/api/ai/configs', {
         method: 'POST',
-        body: JSON.stringify({ provider, model, endpoint, apiKey: apiKey || undefined, allowLogs, allowCodeSnippets }),
+        body: JSON.stringify({ provider, model, endpoint, apiKey: apiKey || undefined, storageMode, allowLogs, allowCodeSnippets }),
       });
       setApiKey('');
       await onRefresh();
@@ -160,10 +161,18 @@ export function AiAssistantPage({
             onChange={(e) => setApiKey(e.target.value)}
             placeholder={activeCfg?.hasApiKey ? `Saved in OS vault (${activeCfg.maskedApiKey}) — leave blank to keep` : 'API Key (optional for Ollama)'}
           />
+          <select className="field" value={storageMode} onChange={(e) => setStorageMode(e.target.value as any)}>
+            <option value="os_vault">OS Credential Store (Windows DPAPI / macOS Keychain / Linux Secret Service)</option>
+            <option value="session_only">Session-Only In-Memory (cleared on restart; never persisted)</option>
+          </select>
           <label className="row muted">
             <input type="checkbox" checked={allowLogs} onChange={(e) => setAllowLogs(e.target.checked)} />
             Allow sending secret-masked error logs to AI provider
           </label>
+          <select className="field" value={storageMode} onChange={(e) => setStorageMode(e.target.value as any)}>
+            <option value="os_vault">OS Credential Store (Windows DPAPI / macOS Keychain / Linux Secret Service)</option>
+            <option value="session_only">Session-Only In-Memory (cleared on restart; never persisted)</option>
+          </select>
           <label className="row muted">
             <input type="checkbox" checked={allowCodeSnippets} onChange={(e) => setAllowCodeSnippets(e.target.checked)} />
             Allow sending minimal failing excerpts (never full repo)

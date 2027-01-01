@@ -2,6 +2,7 @@ export type Severity = 'Critical' | 'High' | 'Medium' | 'Low' | 'Informational';
 
 export type ExecutionMode = 'trusted_local' | 'isolated_sandbox';
 export type SupportLevel = 'first_class' | 'detected_only';
+export type CredentialStorageMode = 'os_vault' | 'session_only';
 
 export type PipelineStatus = 'queued' | 'running' | 'passed' | 'failed' | 'cancelled' | 'interrupted';
 export type StageStatus = 'pending' | 'running' | 'passed' | 'failed' | 'skipped' | 'cancelled';
@@ -11,6 +12,7 @@ export type DeploymentAttemptStatus =
   | 'running'
   | 'staging'
   | 'health_check'
+  | 'gateway_switching'
   | 'activating'
   | 'succeeded'
   | 'failed'
@@ -142,6 +144,7 @@ export interface DiagnosticIssue {
   line?: number | null;
   symbol?: string | null;
   observedFact: string;
+  aiHypothesis: string;
   description: string;
   reproductionSteps: string;
   rootCause: string;
@@ -187,6 +190,8 @@ export interface FixProposal {
   searchBlock: string;
   replaceBlock: string;
   backupPath?: string | null;
+  originalChecksum?: string | null;
+  postPatchChecksum?: string | null;
   status: 'proposed' | 'approved_applied' | 'reverted' | 'rejected' | 'failed';
   validationRunId?: string | null;
   createdAt: string;
@@ -241,9 +246,16 @@ export interface DeploymentReview {
   };
 }
 
-/**
- * Immutable, checksum-verified successful release stored in `releases`.
- */
+export interface GatewayStatus {
+  projectId: string;
+  listening: boolean;
+  gatewayPort: number | null;
+  gatewayUrl: string | null;
+  activeUpstreamPort: number | null;
+  activeReleaseId: string | null;
+  activeReleaseVersion: string | null;
+}
+
 export interface ReleaseRecord {
   id: string;
   projectId: string;
@@ -256,8 +268,11 @@ export interface ReleaseRecord {
   artifactChecksum: string;
   target: string;
   port?: number | null;
+  upstreamPort?: number | null;
   deployUrl?: string | null;
+  gatewayUrl?: string | null;
   pid?: number | null;
+  processCreationTime?: string | null;
   configFingerprint: string;
   migrationVersion: string;
   rollbackAvailable: boolean;
@@ -265,9 +280,6 @@ export interface ReleaseRecord {
   manifestJson: string;
 }
 
-/**
- * Every deployment attempt (succeeded, failed, interrupted, rolled_back) stored in `deployment_attempts`.
- */
 export interface DeploymentAttemptRecord {
   id: string;
   projectId: string;
@@ -290,19 +302,27 @@ export interface DeploymentAttemptRecord {
   completedAt?: string | null;
 }
 
-/**
- * Authoritative deployment memory per project:
- * separates currentAttempt, activeRelease, lastSuccessfulRelease, and previousSuccessfulRelease.
- */
+export interface DeploymentJournalEntry {
+  id: string;
+  attemptId: string;
+  projectId: string;
+  state: string;
+  message: string;
+  timestamp: string;
+}
+
 export interface ProjectDeploymentMemory {
   projectId: string;
   currentAttempt: DeploymentAttemptRecord | null;
   activeRelease: ReleaseRecord | null;
   lastSuccessfulRelease: ReleaseRecord | null;
   previousSuccessfulRelease: ReleaseRecord | null;
+  activeDiffersFromLastSuccessful: boolean;
   rollbackAvailable: boolean;
+  gateway: GatewayStatus;
   releases: ReleaseRecord[];
   attempts: DeploymentAttemptRecord[];
+  journal: DeploymentJournalEntry[];
   recoveryNotices: string[];
 }
 
@@ -313,11 +333,29 @@ export interface AiProviderConfig {
   endpoint: string;
   hasApiKey: boolean;
   credentialRef: string | null;
+  storageMode: CredentialStorageMode;
   maskedApiKey: string;
   allowCodeSnippets: boolean;
   allowLogs: boolean;
   isActive: boolean;
   updatedAt: string;
+}
+
+export interface ScopedPermissionRecord {
+  id: string;
+  projectId: string | null;
+  executionMode: ExecutionMode;
+  executable: string | null;
+  arguments: string | null;
+  workingDir: string | null;
+  operationType: string;
+  actor: string;
+  approved: boolean;
+  scope: 'once' | 'session';
+  expiresAt: string | null;
+  status: 'approved' | 'denied' | 'expired';
+  details: string;
+  createdAt: string;
 }
 
 export interface AuditLogEntry {
