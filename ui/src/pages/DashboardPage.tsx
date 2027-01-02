@@ -25,7 +25,7 @@ export function statusPill(status?: string | null) {
   }
   const s = status.toLowerCase();
   const label = formatStatusLabel(status);
-  if (['passed', 'succeeded', 'up', 'healthy', 'connected', 'isolated_ready', 'isolation_verified', 'provisioned', 'read_write_tested', 'ready', 'allowed', 'first_class', 'running', 'complete'].includes(s)) {
+  if (['pass', 'passed', 'succeeded', 'up', 'healthy', 'connected', 'isolated_ready', 'isolation_verified', 'provisioned', 'read_write_tested', 'ready', 'allowed', 'first_class', 'running', 'complete'].includes(s)) {
     return (
       <span className="pill pill-ok">
         <span className="status-dot status-dot-ok" aria-hidden="true" />
@@ -33,7 +33,7 @@ export function statusPill(status?: string | null) {
       </span>
     );
   }
-  if (['failed', 'down', 'unhealthy', 'blocked', 'critical', 'high', 'denied', 'crashed'].includes(s)) {
+  if (['fail', 'failed', 'down', 'unhealthy', 'blocked', 'critical', 'high', 'denied', 'crashed'].includes(s)) {
     return (
       <span className="pill pill-err">
         <span className="status-dot status-dot-err" aria-hidden="true" />

@@ -124,7 +124,7 @@ export class PreviewGateway {
       return curFrontend ?? curBackend;
     };
 
-    const server = http.createServer((req, res) => {
+    const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
       if (!isAllowedPreviewHost(req.headers.host)) {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: 'Forbidden: invalid preview Host header.' }));
@@ -171,10 +171,9 @@ export class PreviewGateway {
       });
 
       req.pipe(upstreamReq, { end: true });
-    });
+    };
 
-    // Transparent WebSocket upgrade support
-    server.on('upgrade', (req, clientSocket, head) => {
+    const handleUpgrade = (req: http.IncomingMessage, clientSocket: import('node:stream').Duplex, head: Buffer) => {
       if (!isAllowedPreviewHost(req.headers.host)) {
         clientSocket.destroy();
         return;
@@ -196,12 +195,30 @@ export class PreviewGateway {
       });
       upstreamSocket.on('error', () => clientSocket.destroy());
       clientSocket.on('error', () => upstreamSocket.destroy());
-    });
+    };
+
+    const server = http.createServer(handleRequest);
+    server.on('upgrade', handleUpgrade);
 
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, '127.0.0.1', () => resolve());
     });
+
+    // Also bind strictly on IPv6 loopback (::1) so `*.preview.localhost` and `localhost`
+    // work seamlessly when OS/Node DNS resolves loopback to ::1 first.
+    let ipv6Server: http.Server | null = null;
+    try {
+      const s6 = http.createServer(handleRequest);
+      s6.on('upgrade', handleUpgrade);
+      await new Promise<void>((resolve, reject) => {
+        s6.once('error', reject);
+        s6.listen(port, '::1', () => resolve());
+      });
+      ipv6Server = s6;
+    } catch {
+      ipv6Server = null;
+    }
 
     return {
       port,
@@ -221,7 +238,10 @@ export class PreviewGateway {
         routingManifest.backendPort = b;
       },
       stop: async () => {
-        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await Promise.all([
+          new Promise<void>((resolve) => server.close(() => resolve())),
+          ipv6Server ? new Promise<void>((resolve) => ipv6Server!.close(() => resolve())) : Promise.resolve(),
+        ]);
       },
     };
   }

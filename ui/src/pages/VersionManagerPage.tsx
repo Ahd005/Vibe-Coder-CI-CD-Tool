@@ -31,8 +31,8 @@ export function VersionManagerPage({
     destinationRef: string;
   }>(null);
   const [reason, setReason] = useState('');
-  const [verifyBefore, setVerifyBefore] = useState(true);
-  const [runTests, setRunTests] = useState(false);
+  const [allowLocalVerify, setAllowLocalVerify] = useState(false);
+  const [emergencyOverride, setEmergencyOverride] = useState(false);
   const [lastVerification, setLastVerification] = useState<any>(null);
   const [initCommit, setInitCommit] = useState('');
 
@@ -83,8 +83,10 @@ export function VersionManagerPage({
         method: 'POST',
         body: JSON.stringify({
           stableCommit: initCommit.trim(),
-          verifyBeforePin: verifyBefore,
-          runTests,
+          verifyBeforePin: true,
+          runTests: true,
+          allowTrustedLocalVerification: allowLocalVerify,
+          approvedByUser: true,
         }),
       });
       setOverview(res.overview);
@@ -102,10 +104,14 @@ export function VersionManagerPage({
     try {
       const res = await apiRequest(`${apiBase}/verify`, {
         method: 'POST',
-        body: JSON.stringify({ targetRef: ref, runTests }),
+        body: JSON.stringify({
+          targetRef: ref,
+          runTests: true,
+          allowTrustedLocalVerification: allowLocalVerify,
+        }),
       });
       setLastVerification(res.verification);
-      onNotify(res.verification.summary, res.verification.passed ? 'ok' : 'err');
+      onNotify(res.verification.summary, res.verification.verdict === 'PASS' ? 'ok' : 'err');
     } catch (err: any) {
       onNotify(err.message, 'err');
     } finally {
@@ -125,14 +131,18 @@ export function VersionManagerPage({
             sourceRef: pendingAction.destinationRef,
             approvedByUser: true,
             reason: reason.trim() || `Promote ${pendingAction.destinationRef} to STABLE`,
-            verifyBeforePromote: verifyBefore,
-            runTests,
+            runTests: true,
+            allowTrustedLocalVerification: allowLocalVerify,
           }),
         });
       } else if (pendingAction.kind === 'undo') {
         res = await apiRequest(`${apiBase}/undo`, {
           method: 'POST',
-          body: JSON.stringify({ approvedByUser: true }),
+          body: JSON.stringify({
+            approvedByUser: true,
+            allowTrustedLocalVerification: allowLocalVerify,
+            emergencyRecoveryOverride: emergencyOverride,
+          }),
         });
       } else {
         const destination =
@@ -146,10 +156,13 @@ export function VersionManagerPage({
           body: JSON.stringify({
             destination,
             commitHash: destination === 'commit' ? pendingAction.destinationCommit : undefined,
+            expectedCommit: pendingAction.destinationCommit,
             approvedByUser: true,
             reason: reason.trim() || pendingAction.label,
-            verifyBeforeSwitch: verifyBefore,
-            runTests,
+            verifyBeforeSwitch: !emergencyOverride,
+            runTests: !emergencyOverride,
+            allowTrustedLocalVerification: allowLocalVerify,
+            emergencyRecoveryOverride: emergencyOverride,
           }),
         });
       }
@@ -157,6 +170,7 @@ export function VersionManagerPage({
       if (res.verification) setLastVerification(res.verification);
       if (res.overview) setOverview(res.overview);
       setPendingAction(null);
+      setEmergencyOverride(false);
       setReason('');
       await onRefresh();
 
@@ -262,9 +276,23 @@ export function VersionManagerPage({
             </p>
             {overview.hasUncommittedChanges && (
               <div className="banner-warn">
-                <strong>{overview.dirtyFiles.length} uncommitted file(s) detected.</strong> Before any switch, VibeCI automatically saves a recovery patch and Git stash checkpoint so zero edits are lost.
+                <strong>{overview.dirtyFiles.length} uncommitted file(s) detected.</strong> Before any switch, VibeCI creates a verified recovery tag, backs up tracked diffs + untracked files, and stashes cleanly before checkout.
               </div>
             )}
+            <div className="row" style={{ flexWrap: 'wrap', fontSize: 13 }}>
+              <span className="muted">Verification isolation:</span>
+              {overview.dockerAvailable ? statusPill('isolated_ready') : statusPill('blocked')}
+              {!overview.dockerAvailable && (
+                <label className="row" style={{ gap: 6, cursor: 'pointer', fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    checked={allowLocalVerify}
+                    onChange={(e) => setAllowLocalVerify(e.target.checked)}
+                  />
+                  <span>Approve <code>trusted_local</code> host verification (Docker unavailable — not container-isolated)</span>
+                </label>
+              )}
+            </div>
           </div>
 
           {/* TWO-STATE SPLIT: OLD / STABLE vs CURRENT / DEVELOPMENT */}
@@ -399,18 +427,23 @@ export function VersionManagerPage({
               <p className="muted" style={{ margin: 0, fontSize: 13 }}>
                 Source: <code className="mono">{overview.currentBranch || 'HEAD'} ({overview.currentShortCommit})</code> →
                 Destination: <code className="mono">{pendingAction.destinationRef} ({pendingAction.destinationCommit.slice(0, 7)})</code>.
-                VibeCI will create an immutable recovery checkpoint first and keep your previous version active if verification fails.
+                VibeCI verifies exact commit identity (TOCTOU protection), runs isolated lockfile install + build + test verification ({overview.dockerAvailable ? 'Docker isolated' : allowLocalVerify ? 'trusted_local approved' : 'Docker required — BLOCKED until approved'}), creates a verified recovery checkpoint, and preserves your active version if verification fails.
               </p>
-              <div className="row" style={{ flexWrap: 'wrap', gap: 14 }}>
+              {pendingAction.kind !== 'promote_stable' && (
                 <label className="row" style={{ fontSize: 13, gap: 6, cursor: 'pointer' }}>
-                  <input type="checkbox" checked={verifyBefore} onChange={(e) => setVerifyBefore(e.target.checked)} />
-                  Verify build in isolated worktree before activating (Recommended)
+                  <input
+                    type="checkbox"
+                    checked={emergencyOverride}
+                    onChange={(e) => setEmergencyOverride(e.target.checked)}
+                  />
+                  <span><strong>Authorized Emergency Recovery Override</strong> (bypasses pre-switch build/test verification — logged in security audit)</span>
                 </label>
-                <label className="row" style={{ fontSize: 13, gap: 6, cursor: 'pointer' }}>
-                  <input type="checkbox" checked={runTests} onChange={(e) => setRunTests(e.target.checked)} disabled={!verifyBefore} />
-                  Also run automated test suite in worktree
-                </label>
-              </div>
+              )}
+              {!overview.dockerAvailable && !allowLocalVerify && !emergencyOverride && (
+                <div className="banner-warn">
+                  Docker is unavailable on this host. Verification will return <strong>BLOCKED</strong> unless you explicitly check the <code>trusted_local</code> approval above.
+                </div>
+              )}
               <div className="row">
                 <input
                   className="input"
@@ -431,12 +464,20 @@ export function VersionManagerPage({
 
           {lastVerification && (
             <div className="card">
-              <div className="row">
+              <div className="row" style={{ flexWrap: 'wrap' }}>
                 <h2>Latest isolated worktree verification</h2>
                 <span className="spacer" />
-                {statusPill(lastVerification.passed ? 'passed' : 'failed')}
+                {statusPill(lastVerification.verdict || (lastVerification.passed ? 'PASS' : 'FAIL'))}
+                <span className="muted mono" style={{ fontSize: 12 }}>
+                  mode={lastVerification.executionModeUsed} · deps={lastVerification.dependencyIsolation} · build={lastVerification.buildStatus} · test={lastVerification.testStatus}
+                </span>
               </div>
               <p className="muted" style={{ margin: '6px 0', fontSize: 13 }}>{lastVerification.summary}</p>
+              {lastVerification.warnings?.length > 0 && (
+                <div className="banner-warn" style={{ marginBottom: 8 }}>
+                  {lastVerification.warnings.join(' | ')}
+                </div>
+              )}
               {lastVerification.logs && (
                 <pre className="log-box" style={{ maxHeight: 180 }}>{lastVerification.logs}</pre>
               )}

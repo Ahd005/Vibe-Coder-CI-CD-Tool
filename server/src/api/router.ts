@@ -286,7 +286,13 @@ export async function startLocalApiServer(options: {
           const verification = await engine.versions.verifyCommitInWorktree(
             process.cwd(),
             String(body.targetRef ?? 'stable'),
-            { runTests: Boolean(body.runTests) }
+            {
+              runTests: body.runTests !== false,
+              verificationMode: body.verificationMode ? (String(body.verificationMode) as never) : 'isolated_sandbox',
+              allowTrustedLocalVerification: Boolean(body.allowTrustedLocalVerification),
+              actor: 'user',
+              projectId: null,
+            }
           );
           sendJson(res, 200, { verification }, mask);
           return;
@@ -302,10 +308,14 @@ export async function startLocalApiServer(options: {
             engine.versions.switchVersion(selfTarget, {
               destination: (String(body.destination ?? 'stable') as 'stable' | 'current' | 'commit'),
               commitHash: body.commitHash ? String(body.commitHash) : undefined,
+              expectedCommit: body.expectedCommit ? String(body.expectedCommit) : undefined,
               approvedByUser: Boolean(body.approvedByUser),
               reason: body.reason ? String(body.reason) : undefined,
               verifyBeforeSwitch: body.verifyBeforeSwitch !== false,
-              runTests: Boolean(body.runTests),
+              runTests: body.runTests !== false,
+              verificationMode: body.verificationMode ? (String(body.verificationMode) as never) : 'isolated_sandbox',
+              allowTrustedLocalVerification: Boolean(body.allowTrustedLocalVerification),
+              emergencyRecoveryOverride: Boolean(body.emergencyRecoveryOverride),
               actor: 'user',
             })
           );
@@ -324,8 +334,9 @@ export async function startLocalApiServer(options: {
               sourceRef: body.sourceRef ? String(body.sourceRef) : undefined,
               approvedByUser: Boolean(body.approvedByUser),
               reason: body.reason ? String(body.reason) : undefined,
-              verifyBeforePromote: body.verifyBeforePromote !== false,
-              runTests: Boolean(body.runTests),
+              runTests: body.runTests !== false,
+              verificationMode: body.verificationMode ? (String(body.verificationMode) as never) : 'isolated_sandbox',
+              allowTrustedLocalVerification: Boolean(body.allowTrustedLocalVerification),
               actor: 'user',
             })
           );
@@ -342,6 +353,9 @@ export async function startLocalApiServer(options: {
           const result = await engine.concurrency.withProjectLock('__vibeci_self__', 'deployment', () =>
             engine.versions.undoLastSwitch(selfTarget, {
               approvedByUser: Boolean(body.approvedByUser),
+              verificationMode: body.verificationMode ? (String(body.verificationMode) as never) : 'isolated_sandbox',
+              allowTrustedLocalVerification: Boolean(body.allowTrustedLocalVerification),
+              emergencyRecoveryOverride: Boolean(body.emergencyRecoveryOverride),
               actor: 'user',
             })
           );
@@ -742,7 +756,11 @@ export async function startLocalApiServer(options: {
                   stableBranch: body.stableBranch ? String(body.stableBranch) : 'stable',
                   currentBranch: body.currentBranch ? String(body.currentBranch) : undefined,
                   verifyBeforePin: body.verifyBeforePin !== false,
-                  runTests: Boolean(body.runTests),
+                  runTests: body.runTests !== false,
+                  verificationMode: body.verificationMode ? (String(body.verificationMode) as never) : 'isolated_sandbox',
+                  allowTrustedLocalVerification: Boolean(body.allowTrustedLocalVerification),
+                  approvedByUser: Boolean(body.approvedByUser),
+                  allowOverwriteExistingStable: Boolean(body.allowOverwriteExistingStable),
                   actor: 'user',
                 }
               )
@@ -766,7 +784,13 @@ export async function startLocalApiServer(options: {
             const verification = await engine.versions.verifyCommitInWorktree(
               p.localPath,
               String(body.targetRef ?? 'HEAD'),
-              { runTests: Boolean(body.runTests) }
+              {
+                runTests: body.runTests !== false,
+                verificationMode: body.verificationMode ? (String(body.verificationMode) as never) : 'isolated_sandbox',
+                allowTrustedLocalVerification: Boolean(body.allowTrustedLocalVerification),
+                actor: 'user',
+                projectId: p.id,
+              }
             );
             return sendJson(res, 200, { verification }, mask);
           }
@@ -780,10 +804,14 @@ export async function startLocalApiServer(options: {
                 {
                   destination: (String(body.destination ?? 'stable') as 'stable' | 'current' | 'commit'),
                   commitHash: body.commitHash ? String(body.commitHash) : undefined,
+                  expectedCommit: body.expectedCommit ? String(body.expectedCommit) : undefined,
                   approvedByUser: Boolean(body.approvedByUser),
                   reason: body.reason ? String(body.reason) : undefined,
                   verifyBeforeSwitch: body.verifyBeforeSwitch !== false,
-                  runTests: Boolean(body.runTests),
+                  runTests: body.runTests !== false,
+                  verificationMode: body.verificationMode ? (String(body.verificationMode) as never) : 'isolated_sandbox',
+                  allowTrustedLocalVerification: Boolean(body.allowTrustedLocalVerification),
+                  emergencyRecoveryOverride: Boolean(body.emergencyRecoveryOverride),
                   actor: 'user',
                 }
               )
@@ -801,8 +829,9 @@ export async function startLocalApiServer(options: {
                   sourceRef: body.sourceRef ? String(body.sourceRef) : undefined,
                   approvedByUser: Boolean(body.approvedByUser),
                   reason: body.reason ? String(body.reason) : undefined,
-                  verifyBeforePromote: body.verifyBeforePromote !== false,
-                  runTests: Boolean(body.runTests),
+                  runTests: body.runTests !== false,
+                  verificationMode: body.verificationMode ? (String(body.verificationMode) as never) : 'isolated_sandbox',
+                  allowTrustedLocalVerification: Boolean(body.allowTrustedLocalVerification),
                   actor: 'user',
                 }
               )
@@ -816,7 +845,13 @@ export async function startLocalApiServer(options: {
             const result = await engine.concurrency.withProjectLock(projectId, 'deployment', () =>
               engine.versions.undoLastSwitch(
                 { projectId: p.id, projectName: p.name, repoPath: p.localPath },
-                { approvedByUser: Boolean(body.approvedByUser), actor: 'user' }
+                {
+                  approvedByUser: Boolean(body.approvedByUser),
+                  verificationMode: body.verificationMode ? (String(body.verificationMode) as never) : 'isolated_sandbox',
+                  allowTrustedLocalVerification: Boolean(body.allowTrustedLocalVerification),
+                  emergencyRecoveryOverride: Boolean(body.emergencyRecoveryOverride),
+                  actor: 'user',
+                }
               )
             );
             return sendJson(res, 200, result, mask);

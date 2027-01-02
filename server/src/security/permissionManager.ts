@@ -12,7 +12,9 @@ export type SensitiveAction =
   | 'remote_deploy'
   | 'share_context_cloud_ai'
   | 'version_switch'
-  | 'version_promote_stable';
+  | 'version_promote_stable'
+  | 'version_local_verification'
+  | 'version_emergency_recovery';
 
 /**
  * Deny-by-default scoped permission gate.

@@ -979,12 +979,18 @@ export interface VersionCommitInfo {
   verificationSummary?: string | null;
 }
 
+export type VersionVerificationVerdict = 'PASS' | 'FAIL' | 'BLOCKED' | 'NOT_RUN';
+
 export interface VersionVerificationResult {
   targetRef: string;
   commit: string;
+  verdict: VersionVerificationVerdict;
   passed: boolean;
-  buildStatus: 'passed' | 'failed' | 'not_configured';
-  testStatus: 'passed' | 'failed' | 'not_configured' | 'skipped';
+  buildStatus: 'PASS' | 'FAIL' | 'NOT_CONFIGURED' | 'BLOCKED' | 'NOT_RUN';
+  testStatus: 'PASS' | 'FAIL' | 'NOT_CONFIGURED' | 'BLOCKED' | 'NOT_RUN';
+  executionModeUsed: ExecutionMode;
+  dependencyIsolation: 'no_dependencies' | 'isolated_lockfile' | 'isolated_install' | 'skipped_blocked' | 'failed';
+  warnings: string[];
   durationMs: number;
   summary: string;
   logs: string;
@@ -994,14 +1000,15 @@ export interface VersionSwitchRecord {
   id: string;
   projectId: string;
   actor: 'user' | 'system' | 'mcp';
-  action: 'switch_to_stable' | 'switch_to_current' | 'switch_to_commit' | 'promote_to_stable' | 'checkpoint' | 'undo';
+  action: 'switch_to_stable' | 'switch_to_current' | 'switch_to_commit' | 'promote_to_stable' | 'checkpoint' | 'undo' | 'emergency_recovery';
   fromBranch: string | null;
   fromCommit: string;
   toBranch: string | null;
   toCommit: string;
   checkpointRef: string | null;
   checkpointPatchPath: string | null;
-  verificationStatus: 'passed' | 'failed' | 'skipped';
+  checkpointStashRef?: string | null;
+  verificationStatus: 'PASS' | 'FAIL' | 'BLOCKED' | 'NOT_RUN' | 'passed' | 'failed' | 'skipped';
   verificationSummary: string;
   outcome: 'succeeded' | 'failed' | 'blocked';
   reason: string;
@@ -1024,6 +1031,7 @@ export interface ProjectVersionOverview {
   projectName: string;
   repoPath: string;
   isGitRepo: boolean;
+  dockerAvailable: boolean;
   activeState: 'old_stable' | 'current_dev' | 'custom';
   currentBranch: string | null;
   currentCommit: string | null;
