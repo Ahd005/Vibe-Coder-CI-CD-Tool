@@ -1,7 +1,9 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type {
+  DatabaseSessionRecord,
   ExecutionMode,
   PreviewCleanupResult,
   PreviewDataInspectorSnapshot,
@@ -12,6 +14,7 @@ import type {
   PreviewServiceAdapterStatus,
 } from '../types.js';
 import type { VibeRepository } from '../db/repository.js';
+import type { CredentialStore } from '../security/credentialStore.js';
 import type { SecurityEngine } from '../security/securityEngine.js';
 import type { PermissionManager } from '../security/permissionManager.js';
 import type { ProcessManager, ManagedProcessHandle } from './processManager.js';
@@ -37,6 +40,7 @@ interface ActivePreview {
   storageDir: string;
   gatewayHandle?: PreviewGatewayHandle;
   sandboxHandle?: PreviewSandboxHandle;
+  staticServer?: http.Server;
   backendHandle?: ManagedProcessHandle;
   frontendHandle?: ManagedProcessHandle;
   backendPidOverride?: number | null;
@@ -47,6 +51,7 @@ interface ActivePreview {
   frontendUrl?: string;
   isolatedDbPath?: string | null;
   dbAdapter: string;
+  databaseSessions: DatabaseSessionRecord[];
   migrationsApplied: string[];
   externalServices: PreviewServiceAdapterStatus[];
   manifest: PreviewEnvironmentManifest;
@@ -108,13 +113,18 @@ export class PreviewEngine {
     private readonly permissions: PermissionManager,
     private readonly processManager: ProcessManager,
     private readonly projects: ProjectManager,
-    private readonly diagnostics: DiagnosticEngine
+    private readonly diagnostics: DiagnosticEngine,
+    credentials?: CredentialStore
   ) {
-    this.dbIsolation = new DatabaseIsolationManager(security);
+    this.dbIsolation = new DatabaseIsolationManager(security, credentials);
     this.builder = new PreviewEnvironmentBuilder(security);
     this.serviceAdapters = new PreviewServiceAdapters(security);
     this.safetyGuard = new PreviewSafetyGuard(this.dbIsolation, this.builder);
     this.previewGateway = new PreviewGateway();
+  }
+
+  public getActiveDatabaseSessions(projectId: string): DatabaseSessionRecord[] {
+    return this.previews.get(projectId)?.databaseSessions ?? [];
   }
 
   public async getReadiness(projectId: string): Promise<PreviewReadinessReport> {
@@ -180,14 +190,16 @@ export class PreviewEngine {
 
     const backendCmd = analysis.detectedCommands.find((c) => c.stageType === 'start_backend');
     const frontendCmd = analysis.detectedCommands.find((c) => c.stageType === 'start_frontend');
-    if (!backendCmd && !frontendCmd) {
+    const staticCmd = analysis.detectedCommands.find((c) => c.stageType === 'start_static');
+    if (!backendCmd && !frontendCmd && !staticCmd) {
       await sandboxHandle.stop();
       this.builder.removeIsolatedWorkspace(sessionDir);
-      throw new Error('No runnable start/dev script detected.');
+      throw new Error('No runnable start/dev/static entrypoint detected.');
     }
 
     const avoidPorts = new Set<number>([sandboxHandle.port]);
     const runtimeErrors: ActivePreview['runtimeErrors'] = [];
+    let staticServer: http.Server | undefined;
 
     const remapCwd = (origCwd: string): string => {
       const rel = path.relative(project.localPath, origCwd);
@@ -264,6 +276,44 @@ export class PreviewEngine {
       });
     }
 
+    // 5b. Built-in loopback static file server for static HTML/CSS/JS projects
+    if (!frontendHandle && staticCmd) {
+      frontendPort = await findFreePort(4600, avoidPorts);
+      avoidPorts.add(frontendPort);
+      const staticRoot = remapCwd(staticCmd.cwd);
+      const mimeMap: Record<string, string> = {
+        '.html': 'text/html; charset=utf-8',
+        '.css': 'text/css; charset=utf-8',
+        '.js': 'application/javascript; charset=utf-8',
+        '.mjs': 'application/javascript; charset=utf-8',
+        '.json': 'application/json; charset=utf-8',
+        '.svg': 'image/svg+xml',
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.webp': 'image/webp',
+      };
+      staticServer = http.createServer((req, res) => {
+        const reqPath = (req.url || '/').split('?')[0];
+        const safeRel = path.normalize(reqPath === '/' ? '/index.html' : reqPath).replace(/^(\.\.[/\\])+/, '');
+        let target = path.join(staticRoot, safeRel);
+        if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+          target = path.join(staticRoot, 'index.html');
+        }
+        if (!fs.existsSync(target)) {
+          res.writeHead(404, { 'Content-Type': 'text/plain' });
+          res.end('Not found');
+          return;
+        }
+        const ext = path.extname(target).toLowerCase();
+        res.writeHead(200, { 'Content-Type': mimeMap[ext] ?? 'application/octet-stream' });
+        fs.createReadStream(target).pipe(res);
+      });
+      await new Promise<void>((resolve, reject) => {
+        staticServer!.once('error', reject);
+        staticServer!.listen(frontendPort!, '127.0.0.1', () => resolve());
+      });
+    }
+
     // 6. Start dedicated local Preview Gateway on dynamic http://<session>.preview.localhost:<4200+>
     const extraBackendPrefixes = analysis.apiRoutes
       .map((r) => {
@@ -299,6 +349,7 @@ export class PreviewEngine {
           isolated: dbProvision.isolated,
           isolatedDbPath: dbProvision.isolatedDbPath,
           migrationsApplied: dbProvision.migrationsApplied,
+          sessions: dbProvision.sessions,
           note: dbProvision.note,
         },
         externalServices,
@@ -320,6 +371,7 @@ export class PreviewEngine {
       storageDir,
       gatewayHandle,
       sandboxHandle,
+      staticServer,
       backendHandle,
       frontendHandle,
       backendPort,
@@ -328,6 +380,7 @@ export class PreviewEngine {
       frontendUrl: frontendPort ? `http://127.0.0.1:${frontendPort}` : backendPort ? `http://127.0.0.1:${backendPort}` : undefined,
       isolatedDbPath: dbProvision.isolatedDbPath,
       dbAdapter: dbProvision.adapter,
+      databaseSessions: dbProvision.sessions,
       migrationsApplied: dbProvision.migrationsApplied,
       externalServices,
       manifest,
@@ -666,6 +719,9 @@ export class PreviewEngine {
 
     if (active.gatewayHandle) await active.gatewayHandle.stop();
     if (active.sandboxHandle) await active.sandboxHandle.stop();
+    if (active.staticServer) {
+      await new Promise<void>((r) => active.staticServer!.close(() => r()));
+    }
 
     // Small pause on Windows to let child file handles release before deleting temp DB/workspace
     await new Promise((r) => setTimeout(r, 250));
@@ -772,6 +828,7 @@ export class PreviewEngine {
             frontendUrl: parsedManifest.frontendPort ? `http://127.0.0.1:${parsedManifest.frontendPort}` : undefined,
             isolatedDbPath: parsedManifest.database.isolatedDbPath,
             dbAdapter: parsedManifest.database.adapter,
+            databaseSessions: parsedManifest.database.sessions ?? [],
             migrationsApplied: parsedManifest.database.migrationsApplied,
             externalServices: parsedManifest.externalServices,
             manifest: { ...parsedManifest, gatewayPort: gwHandle.port, gatewayUrl: gwHandle.previewUrl },

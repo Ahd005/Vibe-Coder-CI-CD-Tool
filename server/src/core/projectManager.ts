@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { ExecutionMode, Project, ProjectConfiguration } from '../types.js';
+import type { ApplicationProfile, ExecutionMode, NetworkMode, Project, ProjectConfiguration } from '../types.js';
 import type { VibeRepository } from '../db/repository.js';
 import type { SecurityEngine } from '../security/securityEngine.js';
 import type { PermissionManager } from '../security/permissionManager.js';
@@ -20,27 +20,37 @@ export class ProjectManager {
   private async loadConfig(projectId: string): Promise<ProjectConfiguration> {
     const row = await this.repo.get('SELECT * FROM project_configurations WHERE project_id = ?', [projectId]);
     if (row) {
+      let databaseRefs: Record<string, string> = {};
+      try {
+        if (row.database_refs_json) databaseRefs = JSON.parse(String(row.database_refs_json));
+      } catch {
+        databaseRefs = {};
+      }
       return {
         projectId: String(row.project_id),
         executionMode: (row.execution_mode as ExecutionMode) || 'trusted_local',
+        networkMode: (row.network_mode as NetworkMode) || 'local',
         trustedScriptsApproved: Boolean(row.trusted_scripts_approved),
         deploymentPort: row.deployment_port != null ? Number(row.deployment_port) : null,
         testDatabaseUrlRef: row.test_database_url_ref ? String(row.test_database_url_ref) : null,
+        databaseRefs,
         updatedAt: String(row.updated_at),
       };
     }
     const now = new Date().toISOString();
     await this.repo.run(
-      `INSERT OR IGNORE INTO project_configurations (project_id, execution_mode, trusted_scripts_approved, updated_at)
-       VALUES (?, 'trusted_local', 0, ?)`,
+      `INSERT OR IGNORE INTO project_configurations (project_id, execution_mode, network_mode, trusted_scripts_approved, database_refs_json, updated_at)
+       VALUES (?, 'trusted_local', 'local', 0, '{}', ?)`,
       [projectId, now]
     );
     return {
       projectId,
       executionMode: 'trusted_local',
+      networkMode: 'local',
       trustedScriptsApproved: false,
       deploymentPort: null,
       testDatabaseUrlRef: null,
+      databaseRefs: {},
       updatedAt: now,
     };
   }
@@ -81,24 +91,30 @@ export class ProjectManager {
     projectId: string,
     patch: Partial<{
       executionMode: ExecutionMode;
+      networkMode: NetworkMode;
       trustedScriptsApproved: boolean;
       deploymentPort: number | null;
       testDatabaseUrlRef: string | null;
+      databaseRefs: Record<string, string>;
     }>
   ): Promise<ProjectConfiguration> {
     const current = await this.loadConfig(projectId);
     const nextMode = patch.executionMode ?? current.executionMode;
+    const nextNetMode: NetworkMode = patch.networkMode ?? current.networkMode ?? 'local';
+    const nextDbRefs = patch.databaseRefs !== undefined ? { ...(current.databaseRefs ?? {}), ...patch.databaseRefs } : current.databaseRefs ?? {};
     this.permissions.validateExecutionMode(nextMode, this.processManager.sandboxAvailable);
 
     const now = new Date().toISOString();
     await this.repo.run(
-      `UPDATE project_configurations SET execution_mode = ?, trusted_scripts_approved = ?,
-       deployment_port = ?, test_database_url_ref = ?, updated_at = ? WHERE project_id = ?`,
+      `UPDATE project_configurations SET execution_mode = ?, network_mode = ?, trusted_scripts_approved = ?,
+       deployment_port = ?, test_database_url_ref = ?, database_refs_json = ?, updated_at = ? WHERE project_id = ?`,
       [
         nextMode,
+        nextNetMode,
         (patch.trustedScriptsApproved ?? current.trustedScriptsApproved) ? 1 : 0,
         patch.deploymentPort !== undefined ? patch.deploymentPort : current.deploymentPort,
         patch.testDatabaseUrlRef !== undefined ? patch.testDatabaseUrlRef : current.testDatabaseUrlRef,
+        JSON.stringify(nextDbRefs),
         now,
         projectId,
       ]
@@ -108,9 +124,41 @@ export class ProjectManager {
       'project.update_config',
       projectId,
       'succeeded',
-      `Updated executionMode=${nextMode}, deploymentPort=${patch.deploymentPort ?? current.deploymentPort ?? 'auto'}`
+      `Updated executionMode=${nextMode}, networkMode=${nextNetMode}, deploymentPort=${patch.deploymentPort ?? current.deploymentPort ?? 'auto'}`
     );
     return await this.loadConfig(projectId);
+  }
+
+  public async getApplicationProfile(projectId: string): Promise<ApplicationProfile | null> {
+    const saved = await this.repo.get('SELECT profile_json FROM application_profiles WHERE project_id = ?', [projectId]);
+    if (saved?.profile_json) {
+      return JSON.parse(String(saved.profile_json)) as ApplicationProfile;
+    }
+    const proj = await this.getProject(projectId);
+    return proj?.analysis?.profile ?? null;
+  }
+
+  public async saveApplicationProfile(
+    projectId: string,
+    patch: Partial<Pick<ApplicationProfile, 'businessDomain' | 'architecture'>>
+  ): Promise<ApplicationProfile> {
+    const project = await this.reanalyseProject(projectId);
+    const current = (await this.getApplicationProfile(projectId)) ?? project.analysis!.profile!;
+    const updated: ApplicationProfile = {
+      ...current,
+      projectId,
+      businessDomain: patch.businessDomain ? { ...current.businessDomain, ...patch.businessDomain } : current.businessDomain,
+      architecture: patch.architecture ? { ...current.architecture, ...patch.architecture } : current.architecture,
+      userEdited: true,
+      generatedAt: new Date().toISOString(),
+    };
+    await this.repo.run(
+      `INSERT INTO application_profiles (project_id, profile_json, user_edited, updated_at)
+       VALUES (?, ?, 1, ?)
+       ON CONFLICT(project_id) DO UPDATE SET profile_json = excluded.profile_json, user_edited = 1, updated_at = excluded.updated_at`,
+      [projectId, JSON.stringify(updated), updated.generatedAt]
+    );
+    return updated;
   }
 
   public async inspectGitMetadata(dir: string): Promise<{ isGitRepo: boolean; branch: string | null; commit: string | null }> {
@@ -312,7 +360,7 @@ export class ProjectManager {
     return (await this.getProject(id))!;
   }
 
-  public async reanalyseProject(projectId: string): Promise<Project> {
+  public async reanalyseProject(projectId: string, toolchainOverrides?: Record<string, boolean>): Promise<Project> {
     const project = await this.getProject(projectId);
     if (!project) throw new Error(`Project not found: ${projectId}`);
     const gitInfo = await this.inspectGitMetadata(project.localPath);
@@ -320,6 +368,7 @@ export class ProjectManager {
       frontendSubdir: project.frontendSubdir,
       backendSubdir: project.backendSubdir,
       dockerAvailable: this.processManager.sandboxAvailable,
+      toolchainOverrides,
     });
     const now = new Date().toISOString();
     await this.repo.run(

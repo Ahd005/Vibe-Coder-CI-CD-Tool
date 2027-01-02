@@ -120,6 +120,40 @@ const TOOL_DEFINITIONS = [
       required: ['projectId'],
     },
   },
+  {
+    name: 'get_application_profile',
+    description: '[Read-Only] Return the structured ApplicationProfile separating business domain, architecture, technology stack, topology, and adapter support status.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  {
+    name: 'get_adapter_support_matrix',
+    description: '[Read-Only] Return all registered technology adapters, probed host runtimes, and capability support statuses.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'get_pipeline_plan',
+    description: '[Read-Only] Return the dynamically generated DAG pipeline plan for a project without executing it.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  {
+    name: 'list_workflows',
+    description: '[Read-Only] List configured custom workflows, optional domain packs, and recent workflow test runs.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  {
+    name: 'propose_workflow_test',
+    description: '[Action] Propose a business workflow test from natural language (always requires developer approval before execution).',
+    inputSchema: {
+      type: 'object',
+      properties: { projectId: { type: 'string' }, instruction: { type: 'string' }, domainPack: { type: 'string' } },
+      required: ['projectId', 'instruction'],
+    },
+  },
+  {
+    name: 'get_security_coverage',
+    description: '[Read-Only] Run local security scan and report scanner coverage, cache freshness, and gaps honestly.',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, networkMode: { type: 'string' } }, required: ['projectId'] },
+  },
 ];
 
 function requireString(args: Record<string, unknown>, key: string): string {
@@ -228,6 +262,44 @@ export async function handleMcpToolCall(
         status: 'awaiting_developer_review',
         proposals: await engine.ai.listFixProposals(requireString(args, 'projectId')),
       };
+    case 'get_application_profile':
+      return await engine.projects.getApplicationProfile(requireString(args, 'projectId'));
+    case 'get_adapter_support_matrix':
+      return {
+        adapters: engine.adapters.listAdapters(),
+        toolchains: Array.from(engine.adapters.probeToolchains().values()),
+      };
+    case 'get_pipeline_plan': {
+      const p = await engine.projects.reanalyseProject(requireString(args, 'projectId'));
+      return engine.pipelines.planner.plan({
+        project: p,
+        analysis: p.analysis!,
+        networkMode: p.config?.networkMode ?? 'local',
+        sandboxAvailable: engine.processManager.sandboxAvailable,
+      });
+    }
+    case 'list_workflows': {
+      const pid = requireString(args, 'projectId');
+      return {
+        workflows: await engine.workflows.listWorkflows(pid),
+        runs: await engine.workflows.listWorkflowRuns(pid),
+        packs: engine.workflows.listDomainPacks(),
+      };
+    }
+    case 'propose_workflow_test':
+      return await engine.workflows.proposeWorkflowFromNaturalLanguage(
+        requireString(args, 'projectId'),
+        requireString(args, 'instruction'),
+        (typeof args.domainPack === 'string' ? args.domainPack : 'generic') as never
+      );
+    case 'get_security_coverage': {
+      const p = await engine.projects.reanalyseProject(requireString(args, 'projectId'));
+      return await engine.securityScanner.scanProject({
+        projectRoot: p.localPath,
+        analysis: p.analysis!,
+        networkMode: (typeof args.networkMode === 'string' ? args.networkMode : p.config?.networkMode ?? 'local') as never,
+      });
+    }
     case 'request_deployment_review':
     case 'request_deployment_approval': {
       const projectId = requireString(args, 'projectId');

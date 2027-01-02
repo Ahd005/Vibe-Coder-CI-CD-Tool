@@ -6,10 +6,13 @@ import type {
   BrowserFlowStepResult,
   BrowserScreenshotRecord,
   BrowserTestReport,
+  DomainPackId,
+  WorkflowStep,
 } from '../types.js';
 import type { VibeRepository } from '../db/repository.js';
 import type { SecurityEngine } from '../security/securityEngine.js';
 import type { DiagnosticEngine } from './diagnosticEngine.js';
+import { OPTIONAL_DOMAIN_PACKS } from './workflowTestingEngine.js';
 
 export function detectLocalChromiumExecutable(): { path: string | null; name: string } {
   const candidates: Array<{ path: string; name: string }> =
@@ -84,12 +87,15 @@ export class BrowserTestingAgent {
     projectId: string;
     previewSessionId: string | null;
     targetUrl: string;
+    domainPack?: DomainPackId | null;
+    workflowSteps?: WorkflowStep[];
+    simulateUnavailable?: boolean;
   }): Promise<BrowserTestReport> {
     const reportId = `BRT-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
     const startedAt = new Date().toISOString();
     const startMs = Date.now();
 
-    if (!this.detectedBrowser.path) {
+    if (params.simulateUnavailable || !this.detectedBrowser.path) {
       const endedAt = new Date().toISOString();
       const unavailable: BrowserTestReport = {
         id: reportId,
@@ -318,89 +324,92 @@ export class BrowserTestingAgent {
         }
       }
 
-      // Return to homepage for interactive workflow testing (e.g. E-Commerce / form buttons)
+      // Return to homepage for generic form structure audit + optional domain/custom workflow steps
       if (page.url() !== params.targetUrl) {
         await page.goto(params.targetUrl, { waitUntil: 'networkidle', timeout: 10_000 });
       }
 
-      // Step 4: Automated interactive UI workflow detection & execution (safe synthetic test inputs!)
-      const runOptionalFlowStep = async (
-        name: string,
-        fn: () => Promise<string | null>
-      ) => {
+      // Step 4: Generic, domain-agnostic form & interactive control inspection (read-only structure check)
+      const formStart = Date.now();
+      const domControls = await page.evaluate(() => ({
+        forms: document.querySelectorAll('form').length,
+        inputs: document.querySelectorAll('input, textarea, select').length,
+        buttons: document.querySelectorAll('button, [role="button"]').length,
+        links: document.querySelectorAll('a[href]').length,
+      }));
+      interactiveSteps.push({
+        name: 'Generic Interactive DOM & Form Audit',
+        status: 'passed',
+        detail: `Inspected ${domControls.links} link(s), ${domControls.buttons} button(s), ${domControls.forms} form(s), ${domControls.inputs} input(s).`,
+        durationMs: Date.now() - formStart,
+      });
+
+      // Step 5: Execute optional domain pack or approved custom browser workflow steps (NO hardcoded e-commerce in core!)
+      const activeSteps: WorkflowStep[] =
+        params.workflowSteps && params.workflowSteps.length > 0
+          ? params.workflowSteps
+          : params.domainPack && params.domainPack !== 'generic'
+          ? (OPTIONAL_DOMAIN_PACKS[params.domainPack]?.defaultWorkflows[0]?.steps ?? [])
+          : [];
+
+      for (const step of activeSteps) {
+        if (step.kind === 'http_request' || step.kind === 'assert_status') continue;
         const sMs = Date.now();
         try {
-          const result = await fn();
-          if (result !== null) {
-            interactiveSteps.push({ name, status: 'passed', detail: result, durationMs: Date.now() - sMs });
+          if (step.kind === 'browser_navigate' && step.path) {
+            const navTarget = new URL(step.path, params.targetUrl).href;
+            const navRes = await page.goto(navTarget, { waitUntil: 'networkidle', timeout: 10_000 });
+            pagesVisited.add(page.url());
+            interactiveSteps.push({
+              name: step.label,
+              status: navRes && navRes.status() < 400 ? 'passed' : 'failed',
+              detail: `Navigated to ${step.path} (HTTP ${navRes?.status() ?? 'none'}).`,
+              durationMs: Date.now() - sMs,
+            });
+          } else if (step.kind === 'browser_fill' && step.selector) {
+            const loc = page.locator(step.selector).first();
+            if ((await loc.count()) === 0) continue;
+            const val = (step.value || 'test').replace('@preview.local', `.${Date.now()}@preview.local`);
+            await loc.fill(val);
+            interactiveSteps.push({
+              name: step.label,
+              status: 'passed',
+              detail: `Filled synthetic preview input (${step.label}).`,
+              durationMs: Date.now() - sMs,
+            });
+          } else if (step.kind === 'browser_click' && step.selector) {
+            const loc = page.locator(step.selector).first();
+            if ((await loc.count()) === 0) continue;
+            await loc.click();
+            await page.waitForTimeout(450);
+            if (/checkout|review|submit|order|reserve|book/i.test(step.label)) {
+              await captureScreenshot(page, step.label.slice(0, 28), 'desktop');
+            }
+            interactiveSteps.push({
+              name: step.label,
+              status: 'passed',
+              detail: `Executed "${step.label}" inside isolated Safe Preview.`,
+              durationMs: Date.now() - sMs,
+            });
+          } else if (step.kind === 'browser_assert_text' && step.expectedText) {
+            const bodyTxt = await page.evaluate(() => document.body?.innerText || '');
+            const found = bodyTxt.toLowerCase().includes(step.expectedText.toLowerCase());
+            interactiveSteps.push({
+              name: step.label,
+              status: found ? 'passed' : 'failed',
+              detail: found ? `Verified expected text "${step.expectedText}".` : `Expected text "${step.expectedText}" not found.`,
+              durationMs: Date.now() - sMs,
+            });
           }
         } catch (err) {
           interactiveSteps.push({
-            name,
+            name: step.label,
             status: 'failed',
             detail: this.security.maskSecrets((err as Error).message),
             durationMs: Date.now() - sMs,
           });
         }
-      };
-
-      // 4a. Test customer registration / login form if present
-      await runOptionalFlowStep('Interactive Auth / Registration Form', async () => {
-        const emailInput = page.locator('input[type="email"], input[name="email"], [data-testid="register-email"]').first();
-        const passInput = page.locator('input[type="password"], input[name="password"], [data-testid="register-password"]').first();
-        if ((await emailInput.count()) === 0 || (await passInput.count()) === 0) return null;
-        const uniqueEmail = `vibe.bot.${Date.now()}@preview.local`;
-        await emailInput.fill(uniqueEmail);
-        const nameInput = page.locator('input[name="name"], [data-testid="register-name"]').first();
-        if ((await nameInput.count()) > 0) await nameInput.fill('VibeCI Quality Agent');
-        await passInput.fill('PreviewTestPass123!');
-        const submitBtn = page
-          .locator('[data-testid="register-submit"], button:has-text("Register"), button:has-text("Sign Up"), button[type="submit"]')
-          .first();
-        if ((await submitBtn.count()) === 0) return null;
-        await submitBtn.click();
-        await page.waitForTimeout(450);
-        return `Submitted synthetic preview account (${uniqueEmail}).`;
-      });
-
-      // 4b. Test Add-to-Cart button if present
-      await runOptionalFlowStep('Interactive Add to Cart Action', async () => {
-        const addBtn = page
-          .locator('[data-testid="add-to-cart"], button:has-text("Add to Cart"), button:has-text("Add to Bag")')
-          .first();
-        if ((await addBtn.count()) === 0) return null;
-        await addBtn.click();
-        await page.waitForTimeout(400);
-        return 'Clicked Add to Cart button and waited for backend update.';
-      });
-
-      // 4c. Test Checkout button if present
-      await runOptionalFlowStep('Interactive Test Checkout Action', async () => {
-        const checkoutBtn = page
-          .locator('[data-testid="checkout-submit"], button:has-text("Checkout"), button:has-text("Place Order")')
-          .first();
-        if ((await checkoutBtn.count()) === 0) return null;
-        await checkoutBtn.click();
-        await page.waitForTimeout(500);
-        await captureScreenshot(page, 'Post-Checkout', 'desktop');
-        return 'Triggered isolated test checkout and captured post-checkout screenshot.';
-      });
-
-      // 4d. Test Product Review form if present
-      await runOptionalFlowStep('Interactive Product Review Submission', async () => {
-        const reviewInput = page
-          .locator('[data-testid="review-comment"], textarea[name="comment"], input[name="comment"]')
-          .first();
-        const reviewBtn = page
-          .locator('[data-testid="review-submit"], button:has-text("Submit Review"), button:has-text("Post Review")')
-          .first();
-        if ((await reviewInput.count()) === 0 || (await reviewBtn.count()) === 0) return null;
-        await reviewInput.fill('Automated browser test review inside isolated VibeCI Safe Preview.');
-        await reviewBtn.click();
-        await page.waitForTimeout(400);
-        await captureScreenshot(page, 'Post-Review', 'desktop');
-        return 'Submitted test product review and captured final screenshot.';
-      });
+      }
 
       await context.close();
     } finally {

@@ -1,8 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import type { Project, ProjectAnalysis } from '../types.js';
+import type {
+  DatabaseEngineType,
+  DatabaseSessionRecord,
+  Project,
+  ProjectAnalysis,
+} from '../types.js';
 import type { SecurityEngine } from '../security/securityEngine.js';
+import type { CredentialStore } from '../security/credentialStore.js';
 
 export interface IsolatedDatabaseProvision {
   adapter: 'sqlite' | 'postgresql' | 'mysql' | 'mongodb' | 'redis' | 'none' | 'unsupported';
@@ -10,6 +16,7 @@ export interface IsolatedDatabaseProvision {
   isolatedDbPath: string | null;
   env: Record<string, string>;
   migrationsApplied: string[];
+  sessions: DatabaseSessionRecord[];
   note: string;
 }
 
@@ -19,15 +26,64 @@ export interface PreviewTableInspection {
   sampleRows: Array<Record<string, unknown>>;
 }
 
+function mapEngineMeta(label: string): { engine: DatabaseEngineType; envVar: string } {
+  const l = label.toLowerCase();
+  if (l.includes('sqlite')) return { engine: 'sqlite', envVar: 'DATABASE_URL' };
+  if (l.includes('postgres')) return { engine: 'postgresql', envVar: 'DATABASE_URL' };
+  if (l.includes('mariadb')) return { engine: 'mariadb', envVar: 'MYSQL_URL' };
+  if (l.includes('mysql')) return { engine: 'mysql', envVar: 'MYSQL_URL' };
+  if (l.includes('mongo')) return { engine: 'mongodb', envVar: 'MONGODB_URI' };
+  if (l.includes('redis')) return { engine: 'redis', envVar: 'REDIS_URL' };
+  if (l.includes('sql server') || l.includes('mssql')) return { engine: 'mssql', envVar: 'MSSQL_URL' };
+  return { engine: 'unsupported', envVar: 'DATABASE_URL' };
+}
+
+function verifyLocalTestConnectionString(rawUrl: string): { ok: boolean; hostLabel: string | null; reason: string } {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    const isProdHint = /prod|production|live|primary/i.test(rawUrl);
+    if (!isLoopback) {
+      return {
+        ok: false,
+        hostLabel: host,
+        reason: `Configured test DB host '${host}' is not a loopback/local test instance. VibeCI refuses non-local DB URLs in Safe Preview.`,
+      };
+    }
+    if (isProdHint) {
+      return {
+        ok: false,
+        hostLabel: host,
+        reason: `Configured DB URL references a production-named database; refusing to use for preview.`,
+      };
+    }
+    return {
+      ok: true,
+      hostLabel: `${host}${parsed.port ? `:${parsed.port}` : ''}`,
+      reason: `Verified dedicated loopback test database on ${host}${parsed.port ? `:${parsed.port}` : ''}.`,
+    };
+  } catch {
+    return {
+      ok: false,
+      hostLabel: null,
+      reason: 'Configured test database reference is not a valid connection URL.',
+    };
+  }
+}
+
 /**
- * DatabaseIsolationManager — enforces strict per-database preview isolation.
- * - SQLite: creates a unique temporary preview SQLite file, runs project SQL migrations,
- *   supports Reset Test Data and read-only Preview Data Inspector queries in an isolated helper process.
- * - PostgreSQL / MySQL / MongoDB / Redis: fail-closed unless an explicit dedicated test DB
- *   URL (or Docker test container) is configured. NEVER falls back to production DB.
+ * Multi-Database DatabaseIsolationManager.
+ * - Provisions an independent DatabaseSessionRecord for EVERY detected database engine in a project
+ *   (SQLite, PostgreSQL, MySQL, MariaDB, MongoDB, Redis, Microsoft SQL Server).
+ * - Resolves external test DB URLs securely via CredentialStore (never logs or exposes passwords).
+ * - Verifies loopback test isolation; fails closed if ANY database in a multi-DB app lacks verified isolation.
  */
 export class DatabaseIsolationManager {
-  constructor(private readonly security: SecurityEngine) {}
+  constructor(
+    private readonly security: SecurityEngine,
+    private readonly credentials?: CredentialStore
+  ) {}
 
   public evaluateIsolation(
     project: Project,
@@ -37,6 +93,7 @@ export class DatabaseIsolationManager {
     adapter: IsolatedDatabaseProvision['adapter'];
     isolated: boolean;
     status: 'isolated_ready' | 'not_configured' | 'no_database';
+    sessions: DatabaseSessionRecord[];
     message: string;
   } {
     const dbs = analysis.databases;
@@ -45,52 +102,130 @@ export class DatabaseIsolationManager {
         adapter: 'none',
         isolated: true,
         status: 'no_database',
+        sessions: [],
         message: 'No database detected; preview runs without a database.',
       };
     }
 
-    const externalDbs = dbs.filter((d) => d !== 'SQLite');
-    if (externalDbs.length > 0) {
-      const primary = externalDbs[0].toLowerCase();
-      const adapterMap: Record<string, IsolatedDatabaseProvision['adapter']> = {
-        postgresql: 'postgresql',
-        mysql: 'mysql',
-        mongodb: 'mongodb',
-        redis: 'redis',
-      };
-      const adapter = adapterMap[primary] ?? 'unsupported';
+    const sessions: DatabaseSessionRecord[] = [];
+    const dbRefs = project.config?.databaseRefs ?? {};
 
-      // Only allow external DB preview if developer explicitly configured an isolated test DB ref
-      if (project.config?.testDatabaseUrlRef) {
-        return {
-          adapter,
+    for (const dbName of dbs) {
+      const { engine, envVar } = mapEngineMeta(dbName);
+      const id = `dbsess-${engine}`;
+
+      if (engine === 'sqlite') {
+        sessions.push({
+          id,
+          engine: 'sqlite',
+          displayName: dbName,
           isolated: true,
           status: 'isolated_ready',
-          message: `Explicit isolated test ${externalDbs.join(', ')} configured via project settings.`,
-        };
+          envVarName: 'DATABASE_URL',
+          isolatedDbPath: null,
+          hostLabel: 'local-temp-file',
+          migrationsApplied: [],
+          readWriteVerified: false,
+          isolationEvidence: 'Unique disposable preview SQLite file per session (original DB never mounted).',
+          message: 'SQLite adapter ready: will provision an isolated temporary preview SQLite DB with project migrations.',
+        });
+        continue;
       }
 
-      return {
-        adapter,
+      // Check per-engine credential ref first, then legacy single testDatabaseUrlRef
+      const ref = dbRefs[engine] || dbRefs[dbName.toLowerCase()] || (dbs.filter((d) => d !== 'SQLite').length === 1 ? project.config?.testDatabaseUrlRef : null);
+
+      if (ref) {
+        // Resolve credential via CredentialStore if it looks like a vault ref, or validate local URL directly
+        let resolvedUrl: string | undefined;
+        if (this.credentials && (ref.startsWith('cred_') || ref.startsWith('cred:'))) {
+          resolvedUrl = this.credentials.retrieveSecret(ref, 'os_vault') ?? this.credentials.retrieveSecret(ref, 'session_only');
+        } else if (/^[a-z0-9+.-]+:\/\//i.test(ref)) {
+          resolvedUrl = ref;
+        }
+
+        if (!resolvedUrl) {
+          sessions.push({
+            id,
+            engine,
+            displayName: dbName,
+            isolated: false,
+            status: 'blocked',
+            envVarName: envVar,
+            isolatedDbPath: null,
+            hostLabel: null,
+            migrationsApplied: [],
+            readWriteVerified: false,
+            isolationEvidence: 'Credential reference could not be resolved from OS vault.',
+            message: `External ${dbName} test credential reference is unreadable or missing from the OS credential store.`,
+          });
+          continue;
+        }
+
+        const check = verifyLocalTestConnectionString(resolvedUrl);
+        sessions.push({
+          id,
+          engine,
+          displayName: dbName,
+          isolated: check.ok,
+          status: check.ok ? 'isolated_ready' : 'blocked',
+          envVarName: envVar,
+          isolatedDbPath: null,
+          hostLabel: check.hostLabel,
+          migrationsApplied: [],
+          readWriteVerified: false,
+          isolationEvidence: check.reason,
+          message: check.ok
+            ? `Isolated test ${dbName} verified (${check.hostLabel}, credentials resolved via vault).`
+            : `Blocked ${dbName}: ${check.reason}`,
+        });
+        continue;
+      }
+
+      sessions.push({
+        id,
+        engine,
+        displayName: dbName,
         isolated: false,
         status: 'not_configured',
+        envVarName: envVar,
+        isolatedDbPath: null,
+        hostLabel: null,
+        migrationsApplied: [],
+        readWriteVerified: false,
+        isolationEvidence: 'No dedicated local test instance configured.',
         message: dockerAvailable
-          ? `DATABASE ISOLATION NOT CONFIGURED: ${externalDbs.join(', ')} detected. Configure a dedicated test database or enable Docker test container isolation before launching write-enabled preview.`
-          : `DATABASE ISOLATION NOT CONFIGURED: ${externalDbs.join(', ')} detected and Docker is unavailable. Configure a dedicated test ${externalDbs.join(', ')} instance explicitly — VibeCI refuses to fall back to the original database.`,
-      };
+          ? `DATABASE ISOLATION NOT CONFIGURED for ${dbName}: configure a dedicated local test ${dbName} instance or enable Docker test container isolation.`
+          : `DATABASE ISOLATION NOT CONFIGURED for ${dbName}: Docker is unavailable. Configure a dedicated local test ${dbName} URL via credential vault — VibeCI refuses to substitute SQLite or touch production.`,
+      });
     }
 
+    const unisolated = sessions.filter((s) => !s.isolated);
+    const allIsolated = unisolated.length === 0;
+    const primaryEngine = sessions.find((s) => s.engine !== 'sqlite')?.engine ?? sessions[0]?.engine ?? 'none';
+    const adapterCompat: IsolatedDatabaseProvision['adapter'] =
+      primaryEngine === 'mariadb'
+        ? 'mysql'
+        : primaryEngine === 'mssql'
+        ? 'unsupported'
+        : (primaryEngine as IsolatedDatabaseProvision['adapter']);
+
     return {
-      adapter: 'sqlite',
-      isolated: true,
-      status: 'isolated_ready',
-      message: 'SQLite adapter ready: will provision an isolated temporary preview SQLite DB with project migrations.',
+      adapter: adapterCompat,
+      isolated: allIsolated,
+      status: allIsolated ? 'isolated_ready' : 'not_configured',
+      sessions,
+      message: allIsolated
+        ? sessions.length > 1
+          ? `All ${sessions.length} database engines verified isolated (${sessions.map((s) => s.displayName).join(', ')}).`
+          : sessions[0].message
+        : unisolated.map((u) => u.message).join(' | '),
     };
   }
 
   /**
-   * Provisions an isolated preview database for the session.
-   * Fails closed if isolation cannot be guaranteed!
+   * Provisions independent isolated database sessions for EVERY detected database.
+   * Fails closed if ANY database engine lacks verified isolation!
    */
   public provisionForSession(params: {
     project: Project;
@@ -105,63 +240,94 @@ export class DatabaseIsolationManager {
       throw new Error(evalRes.message);
     }
 
-    if (evalRes.adapter === 'none') {
+    if (evalRes.sessions.length === 0) {
       return {
         adapter: 'none',
         isolated: true,
         isolatedDbPath: null,
         env: {},
         migrationsApplied: [],
+        sessions: [],
         note: evalRes.message,
       };
     }
 
-    if (evalRes.adapter === 'sqlite') {
-      fs.mkdirSync(params.sessionDir, { recursive: true });
-      const isolatedDbPath = path.join(params.sessionDir, 'preview.sqlite');
-      this.removeSqliteFiles(isolatedDbPath);
+    const env: Record<string, string> = {};
+    let primarySqlitePath: string | null = null;
+    const allMigrationsApplied: string[] = [];
+    const provisionedSessions: DatabaseSessionRecord[] = [];
+    const dbRefs = params.project.config?.databaseRefs ?? {};
 
-      const migrationsApplied = this.applySqliteMigrations(isolatedDbPath, params.workspaceDir, params.analysis.migrations);
+    for (const sess of evalRes.sessions) {
+      if (sess.engine === 'sqlite') {
+        fs.mkdirSync(params.sessionDir, { recursive: true });
+        const isolatedDbPath = path.join(params.sessionDir, 'preview.sqlite');
+        this.removeSqliteFiles(isolatedDbPath);
+        const applied = this.applySqliteMigrations(isolatedDbPath, params.workspaceDir, params.analysis.migrations);
+        primarySqlitePath = isolatedDbPath;
+        allMigrationsApplied.push(...applied);
 
-      return {
-        adapter: 'sqlite',
-        isolated: true,
-        isolatedDbPath,
-        env: {
-          DATABASE_URL: `sqlite://${isolatedDbPath}`,
-          SQLITE_DB_PATH: isolatedDbPath,
-          DB_PATH: isolatedDbPath,
-          VIBECI_PREVIEW_DB_PATH: isolatedDbPath,
-        },
-        migrationsApplied,
-        note:
-          migrationsApplied.length > 0
-            ? `Isolated preview SQLite created with ${migrationsApplied.length} migration(s) applied (${migrationsApplied.join(', ')}). Original database untouched.`
-            : 'Isolated temporary preview SQLite provisioned. Original database untouched.',
-      };
+        env.SQLITE_DB_PATH = isolatedDbPath;
+        env.DB_PATH = isolatedDbPath;
+        env.VIBECI_PREVIEW_DB_PATH = isolatedDbPath;
+        if (!env.DATABASE_URL) env.DATABASE_URL = `sqlite://${isolatedDbPath}`;
+
+        provisionedSessions.push({
+          ...sess,
+          status: 'provisioned',
+          isolatedDbPath,
+          migrationsApplied: applied,
+          readWriteVerified: true,
+          isolationEvidence: `Disposable preview SQLite provisioned at session folder (${applied.length} migration(s) applied).`,
+        });
+      } else {
+        const ref =
+          dbRefs[sess.engine] ||
+          dbRefs[sess.displayName.toLowerCase()] ||
+          params.project.config?.testDatabaseUrlRef ||
+          '';
+        let resolvedUrl = ref;
+        if (this.credentials && (ref.startsWith('cred_') || ref.startsWith('cred:'))) {
+          resolvedUrl =
+            this.credentials.retrieveSecret(ref, 'os_vault') ??
+            this.credentials.retrieveSecret(ref, 'session_only') ??
+            '';
+        }
+        if (resolvedUrl) {
+          env[sess.envVarName] = resolvedUrl;
+          if (sess.engine === 'postgresql') env.POSTGRES_URL = resolvedUrl;
+          if (sess.engine === 'redis') env.REDIS_URL = resolvedUrl;
+          if (sess.engine === 'mongodb') env.MONGODB_URI = resolvedUrl;
+          if (sess.engine === 'mysql' || sess.engine === 'mariadb') env.MYSQL_URL = resolvedUrl;
+          if (sess.engine === 'mssql') env.MSSQL_URL = resolvedUrl;
+        }
+        provisionedSessions.push({
+          ...sess,
+          status: 'provisioned',
+          isolationEvidence: `${sess.isolationEvidence} Injected via ${sess.envVarName} (redacted in logs/manifests).`,
+        });
+      }
     }
 
-    // Explicitly configured external test DB ref
     return {
       adapter: evalRes.adapter,
       isolated: true,
-      isolatedDbPath: null,
-      env: {},
-      migrationsApplied: [],
-      note: evalRes.message,
+      isolatedDbPath: primarySqlitePath,
+      env,
+      migrationsApplied: allMigrationsApplied,
+      sessions: provisionedSessions,
+      note:
+        provisionedSessions.length > 1
+          ? `Provisioned ${provisionedSessions.length} independent isolated database sessions (${provisionedSessions.map((s) => s.displayName).join(', ')}). Original databases untouched.`
+          : provisionedSessions[0].engine === 'sqlite' && allMigrationsApplied.length > 0
+          ? `Isolated preview SQLite created with ${allMigrationsApplied.length} migration(s) applied (${allMigrationsApplied.join(', ')}). Original database untouched.`
+          : evalRes.message,
     };
   }
 
-  /**
-   * Applies `.sql` migrations inside a short isolated Node subprocess using `node:sqlite`
-   * so VibeCI's main HTTP/SSE event loop is never blocked and no original DB is touched.
-   */
   public applySqliteMigrations(isolatedDbPath: string, workspaceDir: string, detectedMigrations: string[]): string[] {
-    const sqlFiles = detectedMigrations
-      .filter((m) => m.toLowerCase().endsWith('.sql'))
-      .sort();
+    const sqlFiles = detectedMigrations.filter((m) => m.toLowerCase().endsWith('.sql')).sort();
 
-    // Ensure the isolated SQLite file exists even if app creates tables on startup
     const script = `
       const fs = require('node:fs');
       const { DatabaseSync } = require('node:sqlite');
@@ -203,10 +369,6 @@ export class DatabaseIsolationManager {
     }
   }
 
-  /**
-   * Read-only paginated & searchable inspection of the isolated preview SQLite database.
-   * Masks sensitive values (passwords/tokens/secrets/card data) and NEVER allows arbitrary SQL.
-   */
   public inspectSqlitePreviewData(
     isolatedDbPath: string | null | undefined,
     opts?: { page?: number; pageSize?: number; search?: string }

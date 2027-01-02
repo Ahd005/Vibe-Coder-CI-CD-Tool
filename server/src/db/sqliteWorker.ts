@@ -473,6 +473,53 @@ const MIGRATIONS: Array<{ version: number; description: string; up: () => void }
       `);
     },
   },
+  {
+    version: 6,
+    description: 'Universal CI/CD: ApplicationProfiles, Workflow Definitions & Runs, Local Vulnerability Cache, DAG metadata, Multi-DB refs & Offline Network Mode',
+    up: () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS application_profiles (
+          project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+          profile_json TEXT NOT NULL,
+          user_edited INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS workflow_definitions (
+          id TEXT PRIMARY KEY,
+          project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+          domain_pack TEXT NOT NULL DEFAULT 'generic',
+          name TEXT NOT NULL,
+          approved INTEGER NOT NULL DEFAULT 0,
+          definition_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS workflow_runs (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          workflow_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          started_at TEXT NOT NULL,
+          ended_at TEXT NOT NULL,
+          result_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS local_vuln_cache (
+          ecosystem TEXT PRIMARY KEY,
+          updated_at TEXT NOT NULL,
+          advisories_json TEXT NOT NULL
+        );
+      `);
+      addColumnIfMissing('project_configurations', 'network_mode', "TEXT NOT NULL DEFAULT 'local'");
+      addColumnIfMissing('project_configurations', 'database_refs_json', "TEXT NOT NULL DEFAULT '{}'");
+      addColumnIfMissing('pipeline_stages', 'component_id', 'TEXT');
+      addColumnIfMissing('pipeline_stages', 'dependencies_json', "TEXT NOT NULL DEFAULT '[]'");
+      addColumnIfMissing('pipeline_runs', 'dag_json', "TEXT NOT NULL DEFAULT '[]'");
+      addColumnIfMissing('pipeline_runs', 'gaps_json', "TEXT NOT NULL DEFAULT '[]'");
+    },
+  },
 ];
 
 function runMigrations(): { integrity: string; migratedVersions: number[]; backupPath: string | null } {

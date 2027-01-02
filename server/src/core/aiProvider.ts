@@ -548,7 +548,9 @@ export class AiIntegrationManager {
     if (params.rerunValidation !== false) {
       const run = await this.pipelines.runPipeline({ projectId: proposal.projectId, trigger: 'retest' });
       validationRunId = run.id;
-      validationPassed = run.status === 'passed';
+      const codeStages = run.stages.filter((s) => s.stageType === 'build' || s.stageType === 'test');
+      const codeChecksPassed = codeStages.length > 0 && codeStages.every((s) => s.status === 'passed' || s.status === 'not_applicable');
+      validationPassed = run.status === 'passed' || (run.status === 'passed_with_gaps' && codeChecksPassed);
     }
 
     await this.repo.run(

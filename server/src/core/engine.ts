@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import { VibeRepository } from '../db/repository.js';
 import { CredentialStore } from '../security/credentialStore.js';
 import { SecurityEngine } from '../security/securityEngine.js';
+import { LocalSecurityScanner } from '../security/localSecurityScanner.js';
 import { PermissionManager } from '../security/permissionManager.js';
 import { ConcurrencyController } from './concurrency.js';
 import { ProcessManager, verifyProcessIdentity, killProcessTree } from './processManager.js';
+import { AdapterRegistry } from './adapterRegistry.js';
 import { ProjectAnalyser } from './projectAnalyser.js';
 import { ProjectManager } from './projectManager.js';
 import { DiagnosticEngine } from './diagnosticEngine.js';
@@ -17,6 +19,8 @@ import { RollbackManager } from './rollbackManager.js';
 import { ReportGenerator } from './reportGenerator.js';
 import { BrowserTestingAgent } from './browserTestingAgent.js';
 import { DockerSandboxAdapter } from './dockerSandboxAdapter.js';
+import { ApplicationTestingEngine } from './applicationTestingEngine.js';
+import { WorkflowTestingEngine } from './workflowTestingEngine.js';
 import { QualityAgent } from './qualityAgent.js';
 import type { AuditLogEntry } from '../types.js';
 
@@ -28,9 +32,11 @@ export class VibeCiEngine {
   public readonly repo: VibeRepository;
   public readonly credentials: CredentialStore;
   public readonly security: SecurityEngine;
+  public readonly securityScanner: LocalSecurityScanner;
   public readonly permissions: PermissionManager;
   public readonly concurrency: ConcurrencyController;
   public readonly processManager: ProcessManager;
+  public readonly adapters: AdapterRegistry;
   public readonly analyser: ProjectAnalyser;
   public readonly projects: ProjectManager;
   public readonly diagnostics: DiagnosticEngine;
@@ -43,6 +49,8 @@ export class VibeCiEngine {
   public readonly reports: ReportGenerator;
   public readonly browserAgent: BrowserTestingAgent;
   public readonly dockerSandbox: DockerSandboxAdapter;
+  public readonly appTester: ApplicationTestingEngine;
+  public readonly workflows: WorkflowTestingEngine;
   public readonly qualityAgent: QualityAgent;
 
   public startupRecoverySummary: string[] = [];
@@ -55,12 +63,15 @@ export class VibeCiEngine {
     this.permissions = new PermissionManager(this.repo);
     this.concurrency = new ConcurrencyController();
     this.processManager = new ProcessManager(this.security);
-    this.analyser = new ProjectAnalyser(this.security);
+    this.securityScanner = new LocalSecurityScanner(this.repo, this.security, this.processManager);
+    this.adapters = new AdapterRegistry();
+    this.analyser = new ProjectAnalyser(this.security, this.adapters);
     this.projects = new ProjectManager(this.repo, this.security, this.permissions, this.processManager, this.analyser);
     this.diagnostics = new DiagnosticEngine(this.repo, this.security);
     this.pipelines = new PipelineEngine(
       this.repo,
       this.security,
+      this.securityScanner,
       this.permissions,
       this.processManager,
       this.projects,
@@ -72,7 +83,8 @@ export class VibeCiEngine {
       this.permissions,
       this.processManager,
       this.projects,
-      this.diagnostics
+      this.diagnostics,
+      this.credentials
     );
     this.ai = new AiIntegrationManager(
       this.repo,
@@ -104,6 +116,8 @@ export class VibeCiEngine {
     this.reports = new ReportGenerator(this.security);
     this.browserAgent = new BrowserTestingAgent(this.repo, this.security, this.diagnostics);
     this.dockerSandbox = new DockerSandboxAdapter();
+    this.appTester = new ApplicationTestingEngine();
+    this.workflows = new WorkflowTestingEngine(this.repo);
     this.qualityAgent = new QualityAgent(
       this.repo,
       this.projects,
@@ -111,7 +125,9 @@ export class VibeCiEngine {
       this.previews,
       this.diagnostics,
       this.browserAgent,
-      this.dockerSandbox
+      this.dockerSandbox,
+      this.appTester,
+      this.workflows
     );
   }
 

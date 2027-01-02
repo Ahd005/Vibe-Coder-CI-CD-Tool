@@ -7,7 +7,9 @@ import {
   FolderGit2,
   Globe,
   History,
+  Layers,
   LayoutDashboard,
+  ListChecks,
   Rocket,
   Settings,
   Shield,
@@ -15,8 +17,11 @@ import {
 import { apiRequest, getAuthToken, initApi } from './api';
 import { DashboardPage } from './pages/DashboardPage';
 import { ProjectsPage } from './pages/ProjectsPage';
+import { ArchitecturePage } from './pages/ArchitecturePage';
 import { PipelinePage } from './pages/PipelinePage';
 import { LivePreviewPage } from './pages/LivePreviewPage';
+import { WorkflowTestingPage } from './pages/WorkflowTestingPage';
+import { DatabaseCenterPage } from './pages/DatabaseCenterPage';
 import { IssuesPage } from './pages/IssuesPage';
 import { AiAssistantPage } from './pages/AiAssistantPage';
 import { DeploymentsPage } from './pages/DeploymentsPage';
@@ -25,6 +30,7 @@ import { SecurityCenterPage } from './pages/SecurityCenterPage';
 
 export default function App() {
   const [tab, setTab] = useState('dashboard');
+  const [uiMode, setUiMode] = useState<'beginner' | 'developer'>('beginner');
   const [bootstrap, setBootstrap] = useState<any>(null);
   const [summary, setSummary] = useState<any>(null);
   const [projects, setProjects] = useState<any[]>([]);
@@ -184,8 +190,11 @@ export default function App() {
   const primaryNav = [
     { id: 'dashboard', label: 'Overview', icon: LayoutDashboard },
     { id: 'projects', label: 'Projects', icon: FolderGit2 },
+    { id: 'architecture', label: 'Architecture', icon: Layers },
     { id: 'pipeline', label: 'Build & tests', icon: Activity },
+    { id: 'workflows', label: 'Workflow tests', icon: ListChecks },
     { id: 'preview', label: 'Live preview', icon: Globe },
+    { id: 'databases', label: 'Databases', icon: Database },
     { id: 'issues', label: 'Issues', icon: AlertTriangle, badge: openIssuesCount },
   ];
 
@@ -226,6 +235,25 @@ export default function App() {
               ))
             )}
           </select>
+        </div>
+
+        <div className="row" style={{ padding: '0 4px', gap: 4 }}>
+          <button
+            type="button"
+            className={`btn btn-sm ${uiMode === 'beginner' ? 'btn-primary' : ''}`}
+            style={{ flex: 1 }}
+            onClick={() => setUiMode('beginner')}
+          >
+            Beginner
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${uiMode === 'developer' ? 'btn-primary' : ''}`}
+            style={{ flex: 1 }}
+            onClick={() => setUiMode('developer')}
+          >
+            Developer
+          </button>
         </div>
 
         <nav className="nav">
@@ -305,6 +333,26 @@ export default function App() {
             onRefresh={refreshGlobal}
             onNotify={notify}
           />
+        )}
+
+        {tab === 'architecture' && (
+          <ArchitecturePage
+            activeProject={activeProject}
+            uiMode={uiMode}
+            onNotify={notify}
+            onRefresh={async () => {
+              await refreshGlobal();
+              if (activeProjectId) await refreshProjectData(activeProjectId);
+            }}
+          />
+        )}
+
+        {tab === 'workflows' && (
+          <WorkflowTestingPage activeProject={activeProject} onNotify={notify} />
+        )}
+
+        {tab === 'databases' && (
+          <DatabaseCenterPage activeProject={activeProject} onNotify={notify} />
         )}
 
         {tab === 'pipeline' && (

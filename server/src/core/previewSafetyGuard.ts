@@ -53,16 +53,28 @@ export class PreviewSafetyGuard {
       });
     }
 
-    // 2. Runnable start command check
+    // 2. Runnable start command check (supports static sites, frontends, backend APIs, microservices, workers)
     const hasRunnable = analysis.detectedCommands.some(
-      (c) => c.stageType === 'start_backend' || c.stageType === 'start_frontend'
+      (c) =>
+        c.stageType === 'start_backend' ||
+        c.stageType === 'start_frontend' ||
+        c.stageType === 'start_static'
+    );
+    const runnableMissingRuntime = analysis.detectedCommands.some(
+      (c) =>
+        (c.stageType === 'start_backend' || c.stageType === 'start_frontend') &&
+        c.runtimeAvailable === false
     );
     if (!hasRunnable) {
-      const msg = 'No runnable "start" or "dev" script detected in package.json.';
+      const msg = 'No runnable web/API/static preview entrypoint detected for this application.';
+      blockedReasons.push(msg);
+      safetyChecks.push({ check: 'Application Entrypoint', status: 'block', detail: msg });
+    } else if (runnableMissingRuntime) {
+      const msg = 'Preview entrypoint detected, but the required local runtime is not installed on this computer.';
       blockedReasons.push(msg);
       safetyChecks.push({ check: 'Application Entrypoint', status: 'block', detail: msg });
     } else {
-      safetyChecks.push({ check: 'Application Entrypoint', status: 'pass', detail: 'Runnable local start/dev command detected.' });
+      safetyChecks.push({ check: 'Application Entrypoint', status: 'pass', detail: 'Runnable local preview service/static entrypoint detected.' });
     }
 
     // 3. Workspace & secret exclusion check
@@ -120,6 +132,7 @@ export class PreviewSafetyGuard {
         status: dbEval.status,
         databases: analysis.databases,
         adapter: dbEval.adapter,
+        sessions: dbEval.sessions,
         message: dbEval.message,
       },
       externalServices: services,

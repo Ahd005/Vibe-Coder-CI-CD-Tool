@@ -25,7 +25,7 @@ export function statusPill(status?: string | null) {
   }
   const s = status.toLowerCase();
   const label = formatStatusLabel(status);
-  if (['passed', 'succeeded', 'up', 'healthy', 'connected', 'isolated_ready', 'ready', 'allowed', 'first_class', 'running'].includes(s)) {
+  if (['passed', 'succeeded', 'up', 'healthy', 'connected', 'isolated_ready', 'provisioned', 'ready', 'allowed', 'first_class', 'running', 'complete'].includes(s)) {
     return (
       <span className="pill pill-ok">
         <span className="status-dot status-dot-ok" aria-hidden="true" />
@@ -41,10 +41,42 @@ export function statusPill(status?: string | null) {
       </span>
     );
   }
-  if (['deploying', 'staging', 'health_check', 'activating', 'warning', 'degraded', 'medium', 'rolled_back', 'interrupted', 'unconfigured_external', 'detected_only', 'needs_attention', 'not configured', 'unavailable'].includes(s)) {
+  if (
+    [
+      'deploying',
+      'staging',
+      'health_check',
+      'activating',
+      'warning',
+      'degraded',
+      'medium',
+      'rolled_back',
+      'interrupted',
+      'unconfigured_external',
+      'detected_only',
+      'partially_supported',
+      'passed_with_gaps',
+      'issues_found',
+      'incomplete',
+      'needs_attention',
+      'not_configured',
+      'not configured',
+      'unavailable',
+      'not installed',
+      'partial',
+    ].includes(s)
+  ) {
     return (
       <span className="pill pill-warn">
         <span className="status-dot status-dot-warn" aria-hidden="true" />
+        {label}
+      </span>
+    );
+  }
+  if (['not_applicable', 'not_run', 'skipped', 'queued', 'pending', 'unsupported'].includes(s)) {
+    return (
+      <span className="pill pill-neutral">
+        <span className="status-dot status-dot-neutral" aria-hidden="true" />
         {label}
       </span>
     );
@@ -192,6 +224,16 @@ export function DashboardPage({
                 <div className="muted" style={{ fontSize: 13 }}>
                   Next step: {latestQualityRun.nextRecommendedAction}
                 </div>
+                {latestQualityRun.verificationBreakdown && (
+                  <div className="row" style={{ gap: 8, marginTop: 4 }}>
+                    {Object.entries(latestQualityRun.verificationBreakdown).map(([dim, val]: [string, any]) => (
+                      <div key={dim} className="card-subtle" style={{ padding: '6px 10px', display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 550 }}>{dim.replace(/([A-Z])/g, ' $1')}</span>
+                        {statusPill(String(val))}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {latestQualityRun.untestedWorkflows?.length > 0 && (
                   <div className="banner banner-warn">
                     <strong>Not tested on this computer:</strong> {latestQualityRun.untestedWorkflows.join(' ')}

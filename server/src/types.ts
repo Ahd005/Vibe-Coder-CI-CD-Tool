@@ -1,11 +1,95 @@
 export type Severity = 'Critical' | 'High' | 'Medium' | 'Low' | 'Informational';
 
 export type ExecutionMode = 'trusted_local' | 'isolated_sandbox';
+export type NetworkMode = 'local' | 'strict_offline';
 export type SupportLevel = 'first_class' | 'detected_only';
+export type CapabilitySupportStatus =
+  | 'FIRST_CLASS'
+  | 'PARTIALLY_SUPPORTED'
+  | 'DETECTED_ONLY'
+  | 'UNAVAILABLE'
+  | 'UNSUPPORTED';
 export type CredentialStorageMode = 'os_vault' | 'session_only';
 
-export type PipelineStatus = 'queued' | 'running' | 'passed' | 'failed' | 'cancelled' | 'interrupted';
-export type StageStatus = 'pending' | 'running' | 'passed' | 'failed' | 'skipped' | 'cancelled';
+export type PipelineStatus =
+  | 'queued'
+  | 'running'
+  | 'passed'
+  | 'passed_with_gaps'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted';
+export type StageStatus =
+  | 'pending'
+  | 'queued'
+  | 'running'
+  | 'passed'
+  | 'failed'
+  | 'skipped'
+  | 'not_applicable'
+  | 'not_configured'
+  | 'unavailable'
+  | 'blocked'
+  | 'cancelled';
+
+export type BusinessDomain =
+  | 'generic'
+  | 'ecommerce'
+  | 'crm'
+  | 'erp'
+  | 'education'
+  | 'healthcare'
+  | 'finance'
+  | 'booking'
+  | 'logistics'
+  | 'saas'
+  | 'inventory';
+
+export type ApplicationArchitecture =
+  | 'static_website'
+  | 'frontend_spa'
+  | 'fullstack_monolith'
+  | 'backend_api'
+  | 'graphql_api'
+  | 'microservices'
+  | 'background_worker'
+  | 'scheduled_job'
+  | 'cli'
+  | 'library'
+  | 'desktop'
+  | 'mobile'
+  | 'unknown';
+
+export type DatabaseEngineType =
+  | 'sqlite'
+  | 'postgresql'
+  | 'mysql'
+  | 'mariadb'
+  | 'mongodb'
+  | 'redis'
+  | 'mssql'
+  | 'none'
+  | 'unsupported';
+
+export type VerificationDimensionStatus =
+  | 'passed'
+  | 'failed'
+  | 'not_run'
+  | 'unavailable'
+  | 'blocked'
+  | 'not_applicable'
+  | 'not_configured'
+  | 'incomplete';
+
+export type DomainPackId =
+  | 'generic'
+  | 'ecommerce'
+  | 'crm'
+  | 'booking'
+  | 'education'
+  | 'inventory'
+  | 'erp'
+  | 'saas';
 
 export type DeploymentAttemptStatus =
   | 'queued'
@@ -24,9 +108,11 @@ export type DeploymentAttemptStatus =
 export interface ProjectConfiguration {
   projectId: string;
   executionMode: ExecutionMode;
+  networkMode?: NetworkMode;
   trustedScriptsApproved: boolean;
   deploymentPort: number | null;
   testDatabaseUrlRef: string | null;
+  databaseRefs?: Record<string, string>;
   updatedAt: string;
 }
 
@@ -50,12 +136,125 @@ export interface Project {
 
 export interface DetectedCommand {
   id: string;
+  componentId?: string;
+  adapterId?: string;
   label: string;
-  stageType: 'install' | 'lint' | 'typecheck' | 'build' | 'test' | 'start_backend' | 'start_frontend';
+  stageType:
+    | 'install'
+    | 'format'
+    | 'lint'
+    | 'typecheck'
+    | 'build'
+    | 'test'
+    | 'integration_test'
+    | 'start_backend'
+    | 'start_frontend'
+    | 'start_worker'
+    | 'start_static'
+    | 'run_cli';
   command: string;
   args: string[];
   cwd: string;
   requiresApproval: boolean;
+  requiredRuntime?: string;
+  runtimeAvailable?: boolean;
+  setupInstructions?: string;
+}
+
+export interface ToolchainProbeResult {
+  name: string;
+  available: boolean;
+  version: string | null;
+  executablePath: string | null;
+  setupHint: string;
+}
+
+export interface ApplicationComponent {
+  id: string;
+  name: string;
+  relativePath: string;
+  kind: 'static' | 'frontend' | 'backend_api' | 'graphql_api' | 'fullstack' | 'worker' | 'scheduled_job' | 'cli' | 'library' | 'unknown';
+  adapterId: string;
+  languages: string[];
+  frameworks: string[];
+  packageManager: string | null;
+  runtime: string | null;
+  runtimeAvailable: boolean;
+  supportStatus: CapabilitySupportStatus;
+  capabilities: {
+    build: CapabilitySupportStatus;
+    test: CapabilitySupportStatus;
+    lint: CapabilitySupportStatus;
+    typecheck: CapabilitySupportStatus;
+    preview: CapabilitySupportStatus;
+    security: CapabilitySupportStatus;
+    deploy: CapabilitySupportStatus;
+  };
+  databases: string[];
+  entryPoints: string[];
+  testFrameworks: string[];
+  apiSpecFiles: string[];
+  graphqlSchemas: string[];
+  dependsOn: string[];
+  notes: string[];
+}
+
+export interface TopologyEdge {
+  from: string;
+  to: string;
+  relationship: 'calls_api' | 'uses_database' | 'publishes_queue' | 'serves_frontend' | 'depends_on';
+  label: string;
+}
+
+export interface ApplicationProfile {
+  profileVersion: number;
+  projectId?: string;
+  projectName: string;
+  generatedAt: string;
+  userEdited: boolean;
+  businessDomain: {
+    primary: BusinessDomain;
+    confidence: number;
+    evidence: string[];
+    optionalPackSuggested: DomainPackId | null;
+  };
+  architecture: {
+    primary: ApplicationArchitecture;
+    secondary: ApplicationArchitecture[];
+    confidence: number;
+    summary: string;
+  };
+  languages: string[];
+  frameworks: string[];
+  runtimes: ToolchainProbeResult[];
+  packageManagers: string[];
+  buildTools: string[];
+  components: ApplicationComponent[];
+  topology: TopologyEdge[];
+  databases: Array<{
+    id: string;
+    engine: DatabaseEngineType;
+    displayName: string;
+    detectedInComponents: string[];
+    migrations: string[];
+    envVarHint: string;
+  }>;
+  externalIntegrations: string[];
+  testFrameworks: string[];
+  apiSpecs: {
+    openApiFiles: string[];
+    graphqlFiles: string[];
+    detectedRoutesCount: number;
+  };
+  deploymentConfigs: string[];
+  supportCapabilities: Array<{
+    ecosystem: string;
+    adapterId: string;
+    status: CapabilitySupportStatus;
+    runtimeAvailable: boolean;
+    limitations: string[];
+  }>;
+  missingConfigurations: Array<{ severity: Severity; item: string; recommendation: string }>;
 }
 
 export interface MonorepoApp {
@@ -100,11 +299,14 @@ export interface ProjectAnalysis {
   missingConfigurations: Array<{ severity: Severity; item: string; recommendation: string }>;
   architectureSummary: string;
   fileCount: number;
+  profile?: ApplicationProfile;
 }
 
 export interface PipelineStage {
   id: string;
   runId: string;
+  componentId?: string | null;
+  dependencies?: string[];
   name: string;
   stageType: string;
   status: StageStatus;
@@ -131,6 +333,8 @@ export interface PipelineRun {
   endedAt?: string | null;
   durationMs?: number | null;
   stages: PipelineStage[];
+  gaps?: string[];
+  dag?: Array<{ stageId: string; componentId: string | null; stageType: string; dependencies: string[] }>;
   summary: string;
 }
 
@@ -219,6 +423,7 @@ export interface PreviewEnvironmentManifest {
     isolated: boolean;
     isolatedDbPath: string | null;
     migrationsApplied: string[];
+    sessions?: DatabaseSessionRecord[];
     note: string;
   };
   externalServices: PreviewServiceAdapterStatus[];
@@ -240,6 +445,7 @@ export interface PreviewReadinessReport {
     status: 'isolated_ready' | 'not_configured' | 'no_database';
     databases: string[];
     adapter: string;
+    sessions?: DatabaseSessionRecord[];
     message: string;
   };
   externalServices: PreviewServiceAdapterStatus[];
@@ -561,19 +767,152 @@ export interface ProjectHealthReadinessReport {
   beginnerRecommendations: string[];
 }
 
-export interface QualityAgentRun {
+export interface DatabaseSessionRecord {
+  id: string;
+  engine: DatabaseEngineType;
+  displayName: string;
+  isolated: boolean;
+  status: 'isolated_ready' | 'provisioned' | 'not_configured' | 'blocked' | 'unavailable' | 'no_database';
+  envVarName: string;
+  isolatedDbPath: string | null;
+  hostLabel: string | null;
+  migrationsApplied: string[];
+  readWriteVerified: boolean;
+  isolationEvidence: string;
+  message: string;
+}
+
+export interface SecurityScannerResult {
+  scannerId: string;
+  ecosystem: string;
+  status: 'passed' | 'failed' | 'unavailable' | 'not_applicable' | 'incomplete';
+  offlineCompatible: boolean;
+  cacheFreshness: 'fresh' | 'stale' | 'empty' | 'live' | 'not_applicable';
+  vulnerabilityCount: number | null;
+  criticalCount: number;
+  highCount: number;
+  findings: Array<{
+    severity: Severity;
+    rule: string;
+    target: string;
+    message: string;
+    suggestedFix: string;
+  }>;
+  summary: string;
+}
+
+export interface SecurityScanReport {
+  scannedAt: string;
+  networkMode: NetworkMode;
+  overallStatus: 'passed' | 'passed_with_gaps' | 'failed' | 'incomplete';
+  coverageStatus: 'complete' | 'incomplete' | 'unavailable';
+  scanners: SecurityScannerResult[];
+  secretFindingsCount: number;
+  configFindingsCount: number;
+  knownVulnerabilityCount: number | null;
+  gaps: string[];
+  summary: string;
+}
+
+export interface ApplicationTestCheck {
+  id: string;
+  category: 'api' | 'database' | 'worker' | 'frontend' | 'static' | 'contract';
+  name: string;
+  status: VerificationDimensionStatus;
+  durationMs: number;
+  evidence: string;
+  target?: string;
+}
+
+export interface ApplicationTestReport {
   id: string;
   projectId: string;
-  status: 'passed' | 'issues_found' | 'failed';
   startedAt: string;
   endedAt: string;
   durationMs: number;
+  overallStatus: 'passed' | 'passed_with_gaps' | 'failed' | 'not_applicable';
+  checks: ApplicationTestCheck[];
+  summary: string;
+}
+
+export interface WorkflowStep {
+  id: string;
+  kind: 'http_request' | 'browser_navigate' | 'browser_fill' | 'browser_click' | 'browser_assert_text' | 'assert_status';
+  label: string;
+  method?: string;
+  path?: string;
+  selector?: string;
+  value?: string;
+  expectedStatus?: number;
+  expectedText?: string;
+  body?: Record<string, unknown>;
+}
+
+export interface WorkflowDefinition {
+  id: string;
+  projectId: string | null;
+  domainPack: DomainPackId;
+  name: string;
+  description: string;
+  preconditions: string[];
+  steps: WorkflowStep[];
+  expectedResults: string[];
+  cleanupProcedure: string;
+  riskLevel: 'low' | 'medium' | 'high';
+  mandatory: boolean;
+  approved: boolean;
+  proposedByAi: boolean;
+  createdAt: string;
+}
+
+export interface WorkflowExecutionResult {
+  id: string;
+  workflowId: string;
+  workflowName: string;
+  domainPack: DomainPackId;
+  status: VerificationDimensionStatus;
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  stepResults: Array<{
+    stepId: string;
+    label: string;
+    status: 'passed' | 'failed' | 'skipped' | 'not_applicable';
+    detail: string;
+    durationMs: number;
+  }>;
+  evidence: string[];
+  summary: string;
+}
+
+export interface QualityVerificationBreakdown {
+  build: VerificationDimensionStatus;
+  unitTests: VerificationDimensionStatus;
+  security: VerificationDimensionStatus;
+  preview: VerificationDimensionStatus;
+  browserTests: VerificationDimensionStatus;
+  apiTests: VerificationDimensionStatus;
+  databaseTests: VerificationDimensionStatus;
+  workflows: VerificationDimensionStatus;
+}
+
+export interface QualityAgentRun {
+  id: string;
+  projectId: string;
+  status: 'passed' | 'passed_with_gaps' | 'issues_found' | 'failed';
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  verificationBreakdown?: QualityVerificationBreakdown;
   healthReadiness: ProjectHealthReadinessReport;
   pipelineRunId: string | null;
   pipelineStatus: string;
   previewUrl: string | null;
   previewRunning: boolean;
   browserReport: BrowserTestReport | null;
+  applicationTestReport?: ApplicationTestReport | null;
+  workflowResults?: WorkflowExecutionResult[];
+  securityReport?: SecurityScanReport | null;
   issuesDetectedCount: number;
   plainLanguageSummary: string;
   untestedWorkflows: string[];

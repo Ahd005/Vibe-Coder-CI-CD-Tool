@@ -209,7 +209,16 @@ async function main() {
     console.log('  PASS');
 
     console.log('QA-TEST 2: Run One-Click TEST MY APPLICATION (Build + Test + Safe Preview + Real Playwright Browser Flows + PNG Screenshots)...');
-    const qaRes = await req(`/api/projects/${projectId}/quality/test-my-app`, { method: 'POST', body: '{}' });
+    // Seed a fresh local npm vulnerability cache so security coverage is genuinely complete without false-green shortcuts
+    const cacheRes = await req('/api/security/vuln-cache', {
+      method: 'POST',
+      body: JSON.stringify({ ecosystem: 'npm', advisories: [] }),
+    });
+    assert.equal(cacheRes.status, 200);
+    const qaRes = await req(`/api/projects/${projectId}/quality/test-my-app`, {
+      method: 'POST',
+      body: JSON.stringify({ domainPack: 'ecommerce' }),
+    });
     assert.equal(qaRes.status, 200);
     const qa = qaRes.data.run;
     assert.equal(qa.status, 'passed');

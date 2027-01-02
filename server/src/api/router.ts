@@ -241,6 +241,32 @@ export async function startLocalApiServer(options: {
           sendJson(res, 200, { backupPath, integrity }, mask);
           return;
         }
+        if (pathname === '/api/system/adapters' && method === 'GET') {
+          sendJson(
+            res,
+            200,
+            {
+              adapters: engine.adapters.listAdapters(),
+              toolchains: Array.from(engine.adapters.probeToolchains().values()),
+            },
+            mask
+          );
+          return;
+        }
+        if (pathname === '/api/system/domain-packs' && method === 'GET') {
+          sendJson(res, 200, { packs: engine.workflows.listDomainPacks() }, mask);
+          return;
+        }
+        if (pathname === '/api/security/vuln-cache' && method === 'POST') {
+          const body = await readJsonBody(req);
+          await engine.securityScanner.updateLocalCache(
+            String(body.ecosystem ?? 'npm'),
+            Array.isArray(body.advisories) ? (body.advisories as never) : [],
+            body.updatedAt ? String(body.updatedAt) : undefined
+          );
+          sendJson(res, 200, { ok: true }, mask);
+          return;
+        }
 
         if (pathname === '/api/projects' && method === 'GET') {
           sendJson(res, 200, { projects: await engine.projects.listProjects() }, mask);
@@ -287,12 +313,129 @@ export async function startLocalApiServer(options: {
             const body = await readJsonBody(req);
             const config = await engine.projects.updateConfiguration(projectId, {
               executionMode: body.executionMode ? (String(body.executionMode) as never) : undefined,
+              networkMode: body.networkMode ? (String(body.networkMode) as never) : undefined,
               trustedScriptsApproved:
                 body.trustedScriptsApproved !== undefined ? Boolean(body.trustedScriptsApproved) : undefined,
               deploymentPort:
                 body.deploymentPort !== undefined ? (body.deploymentPort ? Number(body.deploymentPort) : null) : undefined,
             });
             return sendJson(res, 200, { config }, mask);
+          }
+          if (sub === 'profile' && method === 'GET') {
+            const profile = await engine.projects.getApplicationProfile(projectId);
+            return sendJson(res, 200, { profile }, mask);
+          }
+          if (sub === 'profile' && method === 'PUT') {
+            const body = await readJsonBody(req);
+            const profile = await engine.projects.saveApplicationProfile(projectId, body as never);
+            return sendJson(res, 200, { profile }, mask);
+          }
+          if (sub === 'pipeline/plan' && method === 'GET') {
+            const p = await engine.projects.reanalyseProject(projectId);
+            const plan = engine.pipelines.planner.plan({
+              project: p,
+              analysis: p.analysis!,
+              networkMode: p.config?.networkMode ?? 'local',
+              sandboxAvailable: engine.processManager.sandboxAvailable,
+            });
+            return sendJson(res, 200, { plan }, mask);
+          }
+          if (sub === 'databases' && method === 'GET') {
+            const p = await engine.projects.reanalyseProject(projectId);
+            const evalRes = engine.previews.dbIsolation.evaluateIsolation(p, p.analysis!, engine.processManager.sandboxAvailable);
+            const activeSessions = engine.previews.getActiveDatabaseSessions(projectId);
+            return sendJson(
+              res,
+              200,
+              {
+                databases: p.analysis?.profile?.databases ?? [],
+                isolation: evalRes,
+                sessions: activeSessions.length > 0 ? activeSessions : evalRes.sessions,
+              },
+              mask
+            );
+          }
+          if (sub === 'databases/configure' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const engineName = String(body.engine ?? '').trim().toLowerCase();
+            const testUrl = String(body.testDatabaseUrl ?? '').trim();
+            if (!engineName || !testUrl) {
+              return sendJson(res, 400, { error: 'Both engine and testDatabaseUrl are required.' });
+            }
+            const stored = engine.credentials.storeSecret(testUrl, { storageMode: 'os_vault' });
+            const cfg = await engine.projects.updateConfiguration(projectId, {
+              databaseRefs: { [engineName]: stored.ref },
+            });
+            return sendJson(res, 200, { config: cfg, storedRef: stored.ref }, mask);
+          }
+          if (sub === 'workflows' && method === 'GET') {
+            return sendJson(
+              res,
+              200,
+              {
+                workflows: await engine.workflows.listWorkflows(projectId),
+                runs: await engine.workflows.listWorkflowRuns(projectId),
+                packs: engine.workflows.listDomainPacks(),
+              },
+              mask
+            );
+          }
+          if (sub === 'workflows' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const wf = await engine.workflows.saveWorkflow(projectId, body as never);
+            return sendJson(res, 200, { workflow: wf }, mask);
+          }
+          if (sub === 'workflows/install-pack' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const workflows = await engine.workflows.installDomainPack(
+              projectId,
+              String(body.packId ?? 'generic') as never,
+              Boolean(body.approveImmediately)
+            );
+            return sendJson(res, 200, { workflows }, mask);
+          }
+          if (sub === 'workflows/propose' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const workflow = await engine.workflows.proposeWorkflowFromNaturalLanguage(
+              projectId,
+              String(body.instruction ?? ''),
+              (body.domainPack as never) || 'generic'
+            );
+            return sendJson(res, 200, { workflow }, mask);
+          }
+          const wfApproveMatch = sub.match(/^workflows\/([^/]+)\/approve$/);
+          if (wfApproveMatch && method === 'POST') {
+            const body = await readJsonBody(req);
+            const workflow = await engine.workflows.approveWorkflow(
+              projectId,
+              decodeURIComponent(wfApproveMatch[1]),
+              body.approved !== false
+            );
+            return sendJson(res, 200, { workflow }, mask);
+          }
+          const wfRunMatch = sub.match(/^workflows\/([^/]+)\/run$/);
+          if (wfRunMatch && method === 'POST') {
+            const wfId = decodeURIComponent(wfRunMatch[1]);
+            const list = await engine.workflows.listWorkflows(projectId);
+            const wf = list.find((w) => w.id === wfId);
+            if (!wf) return sendJson(res, 404, { error: 'Workflow not found' });
+            const pv = await engine.previews.inspectPreview(projectId);
+            const result = await engine.workflows.runWorkflow({
+              projectId,
+              workflow: wf,
+              targetBaseUrl: pv.running ? (pv.previewUrl ?? pv.frontendUrl ?? null) : null,
+            });
+            return sendJson(res, 200, { result }, mask);
+          }
+          if (sub === 'security/scan-universal' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const p = await engine.projects.reanalyseProject(projectId);
+            const report = await engine.securityScanner.scanProject({
+              projectRoot: p.localPath,
+              analysis: p.analysis!,
+              networkMode: (body.networkMode as never) || p.config?.networkMode || 'local',
+            });
+            return sendJson(res, 200, { report }, mask);
           }
           if (sub === 'analyse' && method === 'POST') {
             const p = await engine.projects.reanalyseProject(projectId);
@@ -309,6 +452,7 @@ export async function startLocalApiServer(options: {
                 trigger: 'manual',
                 approveInstall: Boolean(body.approveInstall),
                 stageFilter: Array.isArray(body.stageFilter) ? (body.stageFilter as never) : undefined,
+                networkMode: body.networkMode ? (String(body.networkMode) as never) : undefined,
               })
             );
             return sendJson(res, 200, { run }, mask);
@@ -327,6 +471,9 @@ export async function startLocalApiServer(options: {
               engine.qualityAgent.runTestMyApplication({
                 projectId,
                 approveInstall: Boolean(body.approveInstall),
+                networkMode: body.networkMode ? (String(body.networkMode) as never) : undefined,
+                domainPack: body.domainPack !== undefined ? (body.domainPack as never) : undefined,
+                simulateBrowserUnavailable: Boolean(body.simulateBrowserUnavailable),
               })
             );
             return sendJson(res, 200, { run }, mask);

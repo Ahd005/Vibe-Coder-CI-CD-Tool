@@ -15,7 +15,8 @@
     "test:core": "npm run build:server && tsx tests/e2e.test.ts",
     "test:preview": "npm run build:server && tsx tests/safe-preview.e2e.test.ts",
     "test:quality": "npm run build:server && tsx tests/quality-agent.e2e.test.ts",
-    "test": "npm run build:server && tsx tests/e2e.test.ts && tsx tests/safe-preview.e2e.test.ts && tsx tests/quality-agent.e2e.test.ts"
+    "test:universal": "npm run build:server && tsx tests/universal-cicd.e2e.test.ts && tsx tests/false-green-regression.test.ts",
+    "test": "npm run build:server && tsx tests/e2e.test.ts && tsx tests/safe-preview.e2e.test.ts && tsx tests/quality-agent.e2e.test.ts && tsx tests/universal-cicd.e2e.test.ts && tsx tests/false-green-regression.test.ts"
   },
   "dependencies": {
     "playwright-core": "^1.66.1"
