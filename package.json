@@ -1,14 +1,30 @@
 {
   "name": "vibeci",
   "version": "1.0.0",
-  "description": "VibeCI — Local-First AI-Powered CI/CD Automation Platform for Vibe-Code Developers",
-  "private": true,
+  "description": "VibeCI — Local-First AI-Powered CI/CD & Safe Preview CLI for Vibe-Code Developers",
+  "private": false,
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "vibeci": "./server/dist/cli.js"
+  },
+  "files": [
+    "server/dist/**",
+    "ui/dist/**",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Ahd005/Vibe-Coder-CI-CD-Tool.git"
+  },
   "scripts": {
+    "prepare": "npm --prefix ui install --no-audit --no-fund && npm run build",
     "build:server": "tsc -p server/tsconfig.json",
     "build:ui": "npm --prefix ui run build",
     "build": "npm run build:server && npm run build:ui",
-    "start": "node server/dist/index.js",
+    "start": "node server/dist/cli.js start",
     "dev:server": "tsx watch server/src/index.ts",
     "dev:ui": "npm --prefix ui run dev",
     "mcp": "node server/dist/mcp/mcpServer.js",

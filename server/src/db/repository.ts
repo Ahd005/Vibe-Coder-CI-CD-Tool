@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -9,8 +10,13 @@ export function getDefaultDataDir(): string {
   if (process.env.VIBECI_DATA_DIR) {
     return path.resolve(process.env.VIBECI_DATA_DIR);
   }
-  // Store all VibeCI data self-contained inside the project folder (<project-root>/.vibeci)
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  // When installed as a CLI package inside node_modules, keep user data in ~/.vibeci
+  // so it never pollutes the developer's project source or gets wiped on npm install.
+  if (__dirname.toLowerCase().includes(`${path.sep}node_modules${path.sep}`)) {
+    return path.join(os.homedir(), '.vibeci');
+  }
+  // When running directly from the VibeCI repository, keep data self-contained in <repo>/.vibeci
   return path.resolve(__dirname, '..', '..', '..', '.vibeci');
 }
 
