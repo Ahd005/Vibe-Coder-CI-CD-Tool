@@ -25,7 +25,7 @@ export function statusPill(status?: string | null) {
   }
   const s = status.toLowerCase();
   const label = formatStatusLabel(status);
-  if (['passed', 'succeeded', 'up', 'healthy', 'connected', 'isolated_ready', 'provisioned', 'ready', 'allowed', 'first_class', 'running', 'complete'].includes(s)) {
+  if (['passed', 'succeeded', 'up', 'healthy', 'connected', 'isolated_ready', 'isolation_verified', 'provisioned', 'read_write_tested', 'ready', 'allowed', 'first_class', 'running', 'complete'].includes(s)) {
     return (
       <span className="pill pill-ok">
         <span className="status-dot status-dot-ok" aria-hidden="true" />
@@ -52,6 +52,8 @@ export function statusPill(status?: string | null) {
       'medium',
       'rolled_back',
       'interrupted',
+      'connection_configured',
+      'detected',
       'unconfigured_external',
       'detected_only',
       'partially_supported',

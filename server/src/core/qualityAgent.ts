@@ -83,8 +83,11 @@ export class QualityAgent {
       {
         component: 'Database isolation',
         status:
-          previewReady.databaseIsolation.status === 'isolated_ready'
+          previewReady.databaseIsolation.status === 'isolated_ready' ||
+          previewReady.databaseIsolation.status === 'isolation_verified'
             ? 'Connected'
+            : previewReady.databaseIsolation.status === 'connection_configured'
+            ? 'Warning'
             : previewReady.databaseIsolation.status === 'no_database'
             ? 'Ready'
             : 'Not Configured',
@@ -217,7 +220,15 @@ export class QualityAgent {
       arch === 'backend_api' ||
       arch === 'graphql_api' ||
       arch === 'microservices' ||
-      analysis.detectedCommands.some((c) => c.stageType === 'start_backend' || c.stageType === 'start_frontend' || c.stageType === 'start_static');
+      arch === 'background_worker' ||
+      arch === 'scheduled_job' ||
+      analysis.detectedCommands.some(
+        (c) =>
+          c.stageType === 'start_backend' ||
+          c.stageType === 'start_frontend' ||
+          c.stageType === 'start_static' ||
+          c.stageType === 'start_worker'
+      );
 
     // Derive Build, Unit Tests, and Security breakdown strictly from actual stage results
     const mapStagesToDim = (stageTypes: string[]): VerificationDimensionStatus => {
@@ -282,6 +293,7 @@ export class QualityAgent {
       previewUrl,
       backendUrl,
       databaseSessions: evaluatedDbSessions,
+      previewServices: this.previews.getActiveServicesSummary(params.projectId),
     });
 
     const dimFromAppChecks = (cats: Array<'api' | 'database' | 'worker' | 'frontend' | 'static' | 'contract'>): VerificationDimensionStatus => {
@@ -342,6 +354,7 @@ export class QualityAgent {
           projectId: params.projectId,
           workflow: wf,
           targetBaseUrl: previewUrl ?? backendUrl,
+          simulateBrowserUnavailable: params.simulateBrowserUnavailable,
         });
         workflowResults.push(wfRes);
         if (wf.mandatory && wfRes.status !== 'passed') {
@@ -354,6 +367,12 @@ export class QualityAgent {
         workflowDim = 'failed';
       } else if (workflowResults.some((w) => w.status === 'blocked')) {
         workflowDim = 'blocked';
+      } else if (workflowResults.some((w) => w.status === 'unavailable')) {
+        workflowDim = 'unavailable';
+      } else if (workflowResults.some((w) => w.status === 'incomplete')) {
+        workflowDim = 'incomplete';
+      } else if (workflowResults.some((w) => w.status === 'not_configured')) {
+        workflowDim = 'not_configured';
       } else if (workflowResults.some((w) => w.status === 'not_run')) {
         workflowDim = 'not_run';
       } else {

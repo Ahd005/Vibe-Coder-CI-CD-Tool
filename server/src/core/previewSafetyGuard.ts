@@ -35,6 +35,9 @@ export class PreviewSafetyGuard {
     if (!dbEval.isolated) {
       blockedReasons.push(dbEval.message);
       safetyChecks.push({ check: 'Database Isolation', status: 'block', detail: dbEval.message });
+    } else if (!dbEval.isolationVerified) {
+      warnings.push(dbEval.message);
+      safetyChecks.push({ check: 'Database Isolation', status: 'warn', detail: dbEval.message });
     } else {
       safetyChecks.push({ check: 'Database Isolation', status: 'pass', detail: dbEval.message });
     }
@@ -58,11 +61,12 @@ export class PreviewSafetyGuard {
       (c) =>
         c.stageType === 'start_backend' ||
         c.stageType === 'start_frontend' ||
-        c.stageType === 'start_static'
+        c.stageType === 'start_static' ||
+        c.stageType === 'start_worker'
     );
     const runnableMissingRuntime = analysis.detectedCommands.some(
       (c) =>
-        (c.stageType === 'start_backend' || c.stageType === 'start_frontend') &&
+        (c.stageType === 'start_backend' || c.stageType === 'start_frontend' || c.stageType === 'start_worker') &&
         c.runtimeAvailable === false
     );
     if (!hasRunnable) {

@@ -6,26 +6,31 @@ import type {
   ApplicationTestCheck,
   ApplicationTestReport,
   DatabaseSessionRecord,
+  ManagedPreviewServiceSummary,
   Project,
   ProjectAnalysis,
 } from '../types.js';
+import type { ProcessManager } from './processManager.js';
 
 /**
  * ApplicationTestingEngine — generic, domain-agnostic runtime testing.
  * Supports:
- * - Backend REST & GraphQL API contract, OpenAPI/Swagger route probing, and invalid-input checks
+ * - Multi-service Backend REST & GraphQL API contract, OpenAPI/Swagger route probing, and invalid-input checks
  * - Isolated Database connectivity, write/read, transaction rollback, and cleanup checks
  * - Static & Frontend HTTP/HTML availability
- * - Background Worker smoke checks
+ * - Genuine Background Worker & Scheduled Job execution/smoke verification (not just runtime presence!)
  * Never requires browser testing for API-only projects or DB testing for DB-less projects.
  */
 export class ApplicationTestingEngine {
+  constructor(private readonly processManager?: ProcessManager) {}
+
   public async runGenericTests(params: {
     project: Project;
     analysis: ProjectAnalysis;
     previewUrl: string | null;
     backendUrl: string | null;
     databaseSessions: DatabaseSessionRecord[];
+    previewServices?: ManagedPreviewServiceSummary[];
   }): Promise<ApplicationTestReport> {
     const id = `APP-TEST-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
     const startedAt = new Date().toISOString();
@@ -78,6 +83,40 @@ export class ApplicationTestingEngine {
           durationMs: 0,
           evidence: 'Preview is not running; frontend HTTP check was not executed.',
         });
+        // 2d. Multi-service secondary backend API probing (when microservices / multi-backend preview is active)
+        const extraBackends = (params.previewServices ?? []).filter(
+          (s) => s.kind === 'backend_api' && s.url && s.url !== baseApi
+        );
+        for (const svc of extraBackends) {
+          const tSvc = Date.now();
+          try {
+            const probeTarget = `${svc.url!.replace(/\/$/, '')}/health`;
+            let res = await fetch(probeTarget, { signal: AbortSignal.timeout(4000) });
+            if (res.status === 404) {
+              res = await fetch(`${svc.url!.replace(/\/$/, '')}/api/health`, { signal: AbortSignal.timeout(4000) });
+            }
+            const ok = res.status < 500;
+            checks.push({
+              id: crypto.randomUUID(),
+              category: 'api',
+              name: `Service Health Probe (${svc.name})`,
+              status: ok ? 'passed' : 'failed',
+              durationMs: Date.now() - tSvc,
+              target: svc.url!,
+              evidence: `Probed secondary service "${svc.name}" at ${svc.url} -> HTTP ${res.status}.`,
+            });
+          } catch (err) {
+            checks.push({
+              id: crypto.randomUUID(),
+              category: 'api',
+              name: `Service Health Probe (${svc.name})`,
+              status: 'failed',
+              durationMs: Date.now() - tSvc,
+              target: svc.url!,
+              evidence: `Secondary service "${svc.name}" unreachable: ${(err as Error).message}`,
+            });
+          }
+        }
       }
     } else {
       checks.push({
@@ -232,6 +271,40 @@ export class ApplicationTestingEngine {
             });
           }
         }
+        // 2d. Multi-service secondary backend API probing (when microservices / multi-backend preview is active)
+        const extraBackends = (params.previewServices ?? []).filter(
+          (s) => s.kind === 'backend_api' && s.url && s.url !== baseApi
+        );
+        for (const svc of extraBackends) {
+          const tSvc = Date.now();
+          try {
+            const probeTarget = `${svc.url!.replace(/\/$/, '')}/health`;
+            let res = await fetch(probeTarget, { signal: AbortSignal.timeout(4000) });
+            if (res.status === 404) {
+              res = await fetch(`${svc.url!.replace(/\/$/, '')}/api/health`, { signal: AbortSignal.timeout(4000) });
+            }
+            const ok = res.status < 500;
+            checks.push({
+              id: crypto.randomUUID(),
+              category: 'api',
+              name: `Service Health Probe (${svc.name})`,
+              status: ok ? 'passed' : 'failed',
+              durationMs: Date.now() - tSvc,
+              target: svc.url!,
+              evidence: `Probed secondary service "${svc.name}" at ${svc.url} -> HTTP ${res.status}.`,
+            });
+          } catch (err) {
+            checks.push({
+              id: crypto.randomUUID(),
+              category: 'api',
+              name: `Service Health Probe (${svc.name})`,
+              status: 'failed',
+              durationMs: Date.now() - tSvc,
+              target: svc.url!,
+              evidence: `Secondary service "${svc.name}" unreachable: ${(err as Error).message}`,
+            });
+          }
+        }
       }
     } else {
       checks.push({
@@ -324,19 +397,83 @@ export class ApplicationTestingEngine {
       }
     }
 
-    // 4. Background Worker / Scheduled Job Presence Check
+    // 4. Genuine Background Worker / Scheduled Job Execution & Smoke Verification
     const workerComps = profile?.components.filter((c) => c.kind === 'worker' || c.kind === 'scheduled_job') ?? [];
-    if (workerComps.length > 0) {
-      checks.push({
-        id: crypto.randomUUID(),
-        category: 'worker',
-        name: `Background Worker / Scheduler (${workerComps.map((w) => w.name).join(', ')})`,
-        status: workerComps.every((w) => w.runtimeAvailable) ? 'passed' : 'unavailable',
-        durationMs: 0,
-        evidence: workerComps.every((w) => w.runtimeAvailable)
-          ? `Worker entrypoint(s) verified with isolated queue environment (${workerComps.map((w) => w.entryPoints[0] || w.name).join(', ')}).`
-          : `Worker runtime unavailable on host (${workerComps.map((w) => w.notes[0] || 'missing runtime').join('; ')}).`,
-      });
+    const activeWorkers = (params.previewServices ?? []).filter((s) => s.kind === 'worker' || s.kind === 'scheduled_job');
+    if (workerComps.length > 0 || activeWorkers.length > 0) {
+      if (activeWorkers.length > 0) {
+        for (const w of activeWorkers) {
+          const ok = w.status === 'running' || (w.status === 'exited_ok' && w.healthy);
+          checks.push({
+            id: crypto.randomUUID(),
+            category: 'worker',
+            name: `Background Worker Execution (${w.name})`,
+            status: ok ? 'passed' : 'failed',
+            durationMs: 0,
+            target: w.command,
+            evidence: ok
+              ? `Worker "${w.name}" executed cleanly in isolated Safe Preview (status=${w.status}, pid=${w.pid ?? 'exited 0'}, logs=${w.recentLogs.length} line(s)).`
+              : `Worker "${w.name}" crashed or reported fatal errors (status=${w.status}).`,
+          });
+        }
+      } else if (!workerComps.every((w) => w.runtimeAvailable)) {
+        checks.push({
+          id: crypto.randomUUID(),
+          category: 'worker',
+          name: `Background Worker / Scheduler (${workerComps.map((w) => w.name).join(', ')})`,
+          status: 'unavailable',
+          durationMs: 0,
+          evidence: `Worker runtime unavailable on host (${workerComps.map((w) => w.notes[0] || 'missing runtime').join('; ')}).`,
+        });
+      } else {
+        // Attempt a real isolated short-lived worker smoke run if a runnable start_worker command exists!
+        const workerCmd = params.analysis.detectedCommands.find(
+          (c) => c.stageType === 'start_worker' && c.runtimeAvailable !== false
+        );
+        if (workerCmd && this.processManager) {
+          const tW = Date.now();
+          let exitedCode: number | null = null;
+          let exited = false;
+          const handle = this.processManager.startManagedProcess({
+            id: `worker-smoke-${params.project.id}-${Date.now()}`,
+            command: workerCmd.command,
+            args: workerCmd.args,
+            cwd: workerCmd.cwd,
+            strictPreviewEnv: true,
+            env: { VIBECI_PREVIEW: 'true', VIBECI_WORKER_SMOKE: 'true', NODE_ENV: 'test' },
+            onExit: (code) => {
+              exited = true;
+              exitedCode = code;
+            },
+          });
+          await new Promise((r) => setTimeout(r, 900));
+          const alive = handle.isRunning();
+          const fatalErrors = handle.errors.slice();
+          await handle.stop();
+
+          const ok = (alive && fatalErrors.length === 0) || (exited && exitedCode === 0 && fatalErrors.length === 0);
+          checks.push({
+            id: crypto.randomUUID(),
+            category: 'worker',
+            name: `Background Worker Smoke Execution (${workerCmd.label})`,
+            status: ok ? 'passed' : 'failed',
+            durationMs: Date.now() - tW,
+            target: `${workerCmd.command} ${workerCmd.args.join(' ')}`,
+            evidence: ok
+              ? `Executed worker smoke launch (${alive ? 'stayed running cleanly' : 'exited 0'}, ${handle.logs.length} log line(s), 0 errors).`
+              : `Worker smoke launch failed (exited=${exited}, code=${exitedCode}, errors=${fatalErrors.slice(0, 2).join('; ')}).`,
+          });
+        } else {
+          checks.push({
+            id: crypto.randomUUID(),
+            category: 'worker',
+            name: `Background Worker / Scheduler (${workerComps.map((w) => w.name).join(', ')})`,
+            status: 'not_configured',
+            durationMs: 0,
+            evidence: 'Worker component detected, but no executable worker start script was configured to verify.',
+          });
+        }
+      }
     }
 
     const applicable = checks.filter((c) => c.status !== 'not_applicable');

@@ -345,12 +345,12 @@ export class BrowserTestingAgent {
       });
 
       // Step 5: Execute optional domain pack or approved custom browser workflow steps (NO hardcoded e-commerce in core!)
-      const activeSteps: WorkflowStep[] =
-        params.workflowSteps && params.workflowSteps.length > 0
-          ? params.workflowSteps
-          : params.domainPack && params.domainPack !== 'generic'
-          ? (OPTIONAL_DOMAIN_PACKS[params.domainPack]?.defaultWorkflows[0]?.steps ?? [])
-          : [];
+      const hasExplicitSteps = Boolean(params.workflowSteps && params.workflowSteps.length > 0);
+      const activeSteps: WorkflowStep[] = hasExplicitSteps
+        ? params.workflowSteps!
+        : params.domainPack && params.domainPack !== 'generic'
+        ? (OPTIONAL_DOMAIN_PACKS[params.domainPack]?.defaultWorkflows[0]?.steps ?? [])
+        : [];
 
       for (const step of activeSteps) {
         if (step.kind === 'http_request' || step.kind === 'assert_status') continue;
@@ -368,7 +368,15 @@ export class BrowserTestingAgent {
             });
           } else if (step.kind === 'browser_fill' && step.selector) {
             const loc = page.locator(step.selector).first();
-            if ((await loc.count()) === 0) continue;
+            if ((await loc.count()) === 0) {
+              interactiveSteps.push({
+                name: step.label,
+                status: hasExplicitSteps ? 'failed' : 'skipped',
+                detail: `Selector not found on page: ${step.selector}`,
+                durationMs: Date.now() - sMs,
+              });
+              continue;
+            }
             const val = (step.value || 'test').replace('@preview.local', `.${Date.now()}@preview.local`);
             await loc.fill(val);
             interactiveSteps.push({
@@ -379,7 +387,15 @@ export class BrowserTestingAgent {
             });
           } else if (step.kind === 'browser_click' && step.selector) {
             const loc = page.locator(step.selector).first();
-            if ((await loc.count()) === 0) continue;
+            if ((await loc.count()) === 0) {
+              interactiveSteps.push({
+                name: step.label,
+                status: hasExplicitSteps ? 'failed' : 'skipped',
+                detail: `Selector not found on page: ${step.selector}`,
+                durationMs: Date.now() - sMs,
+              });
+              continue;
+            }
             await loc.click();
             await page.waitForTimeout(450);
             if (/checkout|review|submit|order|reserve|book/i.test(step.label)) {
@@ -500,5 +516,196 @@ export class BrowserTestingAgent {
     );
 
     return report;
+  }
+
+  /**
+   * Executes explicit browser workflow steps in a real headless Playwright session and returns
+   * genuine per-step verdicts. Missing selectors ALWAYS fail (never silently skipped), and
+   * unavailable browser binaries ALWAYS return 'unavailable' (never 'passed').
+   */
+  public async executeWorkflowBrowserSteps(params: {
+    targetUrl: string;
+    steps: WorkflowStep[];
+    simulateUnavailable?: boolean;
+  }): Promise<
+    Array<{
+      stepId: string;
+      label: string;
+      status: 'passed' | 'failed' | 'unavailable';
+      detail: string;
+      durationMs: number;
+    }>
+  > {
+    if (params.simulateUnavailable || !this.detectedBrowser.path) {
+      return params.steps.map((step) => ({
+        stepId: step.id,
+        label: step.label,
+        status: 'unavailable',
+        detail: 'Playwright browser runtime unavailable on host; browser workflow step did not execute.',
+        durationMs: 0,
+      }));
+    }
+
+    const results: Array<{
+      stepId: string;
+      label: string;
+      status: 'passed' | 'failed' | 'unavailable';
+      detail: string;
+      durationMs: number;
+    }> = [];
+
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: this.detectedBrowser.path,
+      args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
+    });
+
+    try {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on('pageerror', (err) => pageErrors.push(this.security.maskSecrets(err.message || String(err))));
+
+      // Navigate to base URL if the first browser step isn't already a browser_navigate
+      if (params.steps.length > 0 && params.steps[0].kind !== 'browser_navigate') {
+        await page.goto(params.targetUrl, { waitUntil: 'networkidle', timeout: 15_000 });
+      }
+
+      for (const step of params.steps) {
+        const s0 = Date.now();
+        try {
+          if (step.kind === 'browser_navigate') {
+            const target = step.path ? new URL(step.path, params.targetUrl).href : params.targetUrl;
+            const res = await page.goto(target, { waitUntil: 'networkidle', timeout: 15_000 });
+            const ok = Boolean(res && res.status() < 400);
+            results.push({
+              stepId: step.id,
+              label: step.label,
+              status: ok ? 'passed' : 'failed',
+              detail: `Navigated to ${target} -> HTTP ${res?.status() ?? 'none'}`,
+              durationMs: Date.now() - s0,
+            });
+          } else if (step.kind === 'browser_fill') {
+            if (!step.selector) {
+              results.push({
+                stepId: step.id,
+                label: step.label,
+                status: 'failed',
+                detail: 'Workflow step missing required selector for browser_fill.',
+                durationMs: Date.now() - s0,
+              });
+              continue;
+            }
+            const loc = page.locator(step.selector).first();
+            const count = await loc.count();
+            if (count === 0) {
+              results.push({
+                stepId: step.id,
+                label: step.label,
+                status: 'failed',
+                detail: `Selector not found on page: ${step.selector}`,
+                durationMs: Date.now() - s0,
+              });
+              continue;
+            }
+            const val = (step.value ?? 'test').replace('@preview.local', `.${Date.now()}@preview.local`);
+            await loc.fill(val);
+            results.push({
+              stepId: step.id,
+              label: step.label,
+              status: 'passed',
+              detail: `Filled selector "${step.selector}" with synthetic value.`,
+              durationMs: Date.now() - s0,
+            });
+          } else if (step.kind === 'browser_click') {
+            if (!step.selector) {
+              results.push({
+                stepId: step.id,
+                label: step.label,
+                status: 'failed',
+                detail: 'Workflow step missing required selector for browser_click.',
+                durationMs: Date.now() - s0,
+              });
+              continue;
+            }
+            const loc = page.locator(step.selector).first();
+            const count = await loc.count();
+            if (count === 0) {
+              results.push({
+                stepId: step.id,
+                label: step.label,
+                status: 'failed',
+                detail: `Selector not found on page: ${step.selector}`,
+                durationMs: Date.now() - s0,
+              });
+              continue;
+            }
+            await loc.click();
+            await page.waitForTimeout(300);
+            results.push({
+              stepId: step.id,
+              label: step.label,
+              status: 'passed',
+              detail: `Clicked selector "${step.selector}".`,
+              durationMs: Date.now() - s0,
+            });
+          } else if (step.kind === 'browser_assert_text') {
+            if (!step.expectedText) {
+              results.push({
+                stepId: step.id,
+                label: step.label,
+                status: 'failed',
+                detail: 'Workflow step missing required expectedText for browser_assert_text.',
+                durationMs: Date.now() - s0,
+              });
+              continue;
+            }
+            const bodyTxt = await page.evaluate(() => document.body?.innerText || '');
+            const found = bodyTxt.toLowerCase().includes(step.expectedText.toLowerCase());
+            results.push({
+              stepId: step.id,
+              label: step.label,
+              status: found ? 'passed' : 'failed',
+              detail: found
+                ? `Verified expected text "${step.expectedText}" on page.`
+                : `Expected text "${step.expectedText}" not found on page.`,
+              durationMs: Date.now() - s0,
+            });
+          } else {
+            results.push({
+              stepId: step.id,
+              label: step.label,
+              status: 'failed',
+              detail: `Unsupported browser workflow step kind: ${step.kind}`,
+              durationMs: Date.now() - s0,
+            });
+          }
+        } catch (err) {
+          results.push({
+            stepId: step.id,
+            label: step.label,
+            status: 'failed',
+            detail: this.security.maskSecrets((err as Error).message),
+            durationMs: Date.now() - s0,
+          });
+        }
+      }
+
+      if (pageErrors.length > 0 && results.every((r) => r.status === 'passed')) {
+        results.push({
+          stepId: 'page-errors',
+          label: 'Zero Uncaught Browser Page Exceptions',
+          status: 'failed',
+          detail: `Uncaught page exception(s): ${pageErrors.slice(0, 3).join(' | ')}`,
+          durationMs: 0,
+        });
+      }
+
+      await context.close();
+    } finally {
+      await browser.close();
+    }
+
+    return results;
   }
 }

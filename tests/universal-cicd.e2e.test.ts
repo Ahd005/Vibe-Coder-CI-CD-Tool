@@ -357,16 +357,22 @@ async function main() {
     console.log('  PASS');
 
     // =========================================================================
-    // UNI-TEST 5: True Multi-Database Isolation (PostgreSQL + Redis + MongoDB independent sessions)
+    // UNI-TEST 5: Honest Multi-Database Isolation (PostgreSQL + Redis + MongoDB)
     // =========================================================================
-    console.log('UNI-TEST 5: Multi-database isolation (PostgreSQL + Redis + MongoDB must ALL be isolated independently)...');
+    console.log('UNI-TEST 5: Multi-database isolation (honest connection_configured vs Docker isolation_verified)...');
     const multiDbId = connectedBySlug.get('17-multi-database-app')!;
     const multiProj0 = (await engine.projects.getProject(multiDbId))!;
     const eval0 = engine.previews.dbIsolation.evaluateIsolation(multiProj0, multiProj0.analysis!, false);
     assert.equal(eval0.isolated, false);
     assert.equal(eval0.sessions.length, 3, 'Must create 3 independent database sessions, not just the first DB');
 
-    // Configure only PostgreSQL & Redis — MongoDB still unconfigured -> MUST STAY BLOCKED!
+    // With Docker running, all 3 (PostgreSQL, Redis, MongoDB) qualify for disposable container isolation_verified!
+    const evalDocker = engine.previews.dbIsolation.evaluateIsolation(multiProj0, multiProj0.analysis!, true);
+    assert.equal(evalDocker.isolationVerified, true);
+    assert.equal(evalDocker.status, 'isolation_verified');
+    assert.ok(evalDocker.sessions.every((s) => s.provisioningStrategy === 'docker_disposable_container'));
+
+    // Without Docker: configure PostgreSQL & Redis — MongoDB still unconfigured -> MUST STAY BLOCKED!
     const pgRef = engine.credentials.storeSecret('postgresql://test:test@127.0.0.1:5432/app_test', { storageMode: 'session_only' }).ref;
     const redisRef = engine.credentials.storeSecret('redis://127.0.0.1:6379/2', { storageMode: 'session_only' }).ref;
     await engine.projects.updateConfiguration(multiDbId, { databaseRefs: { postgresql: pgRef, redis: redisRef } });
@@ -374,9 +380,17 @@ async function main() {
     const eval1 = engine.previews.dbIsolation.evaluateIsolation(multiProj1, multiProj1.analysis!, false);
     assert.equal(eval1.isolated, false, 'Must remain blocked while MongoDB is unconfigured');
 
-    // Configure MongoDB with a LOCAL loopback test URL -> NOW all 3 sessions isolate & inject distinct env vars!
+    // Configure MongoDB with a LOCAL loopback URL WITHOUT disposable confirmation -> connection_configured, isolationVerified=false, isolated=false!
     const mongoRef = engine.credentials.storeSecret('mongodb://127.0.0.1:27017/app_preview_test', { storageMode: 'session_only' }).ref;
     await engine.projects.updateConfiguration(multiDbId, { databaseRefs: { mongodb: mongoRef } });
+    const multiProjUnconfirmed = (await engine.projects.getProject(multiDbId))!;
+    const evalUnconfirmed = engine.previews.dbIsolation.evaluateIsolation(multiProjUnconfirmed, multiProjUnconfirmed.analysis!, false);
+    assert.equal(evalUnconfirmed.isolationVerified, false, 'Loopback URLs must NEVER claim container-verified isolation');
+    assert.equal(evalUnconfirmed.isolated, false, 'Must require explicit disposableTestDbConfirmed when Docker is absent');
+    assert.ok(evalUnconfirmed.sessions.every((s) => s.status === 'connection_configured'));
+
+    // With explicit developer disposableTestDbConfirmed=true -> injects all 3 distinct env vars while STILL honestly marking isolationVerified=false!
+    await engine.projects.updateConfiguration(multiDbId, { disposableTestDbConfirmed: true });
     const multiProj2 = (await engine.projects.getProject(multiDbId))!;
     const prov = engine.previews.dbIsolation.provisionForSession({
       project: multiProj2,
@@ -386,7 +400,9 @@ async function main() {
       dockerAvailable: false,
     });
     assert.equal(prov.isolated, true);
+    assert.equal(prov.isolationVerified, false, 'Even confirmed loopback DBs must NOT claim isolationVerified=true without disposable containers');
     assert.equal(prov.sessions.length, 3);
+    assert.ok(prov.sessions.every((s) => s.status === 'connection_configured'));
     assert.ok(prov.env.POSTGRES_URL?.includes('127.0.0.1:5432'));
     assert.ok(prov.env.REDIS_URL?.includes('127.0.0.1:6379'));
     assert.ok(prov.env.MONGODB_URI?.includes('127.0.0.1:27017'));
@@ -412,9 +428,82 @@ async function main() {
       domainPack: 'booking',
     })) as any;
     assert.equal(mcpProposed.approved, false, 'MCP-proposed workflow MUST require explicit developer approval');
+    assert.ok(mcpProposed.steps.length >= 3, 'Natural-language booking proposal should generate executable multi-step workflow');
     console.log('  PASS');
 
-    console.log('\n✅ ALL 20-FIXTURE UNIVERSAL CI/CD ACCEPTANCE TESTS PASSED!');
+    // =========================================================================
+    // UNI-TEST 7: True Multi-Service Preview (2 Backend Services + 1 Background Worker simultaneously!)
+    // =========================================================================
+    console.log('UNI-TEST 7: Multi-service preview orchestration (2 backend APIs + 1 background worker + full cleanup)...');
+    const multiSvcDir = path.join(tempRoot, 'multi-service-live');
+    writeFiles(multiSvcDir, {
+      'auth-svc/package.json': JSON.stringify({
+        name: 'auth-svc',
+        main: 'server.js',
+        scripts: { test: 'node -e "console.log(1)"', start: 'node server.js' },
+      }),
+      'auth-svc/server.js': `
+        const http = require('node:http');
+        http.createServer((req, res) => {
+          res.writeHead(200, {'Content-Type':'application/json'});
+          res.end(JSON.stringify({ service: 'auth', path: req.url }));
+        }).listen(Number(process.env.PORT), '127.0.0.1', () => console.log('auth-svc listening'));
+      `,
+      'billing-svc/package.json': JSON.stringify({
+        name: 'billing-svc',
+        main: 'server.js',
+        scripts: { test: 'node -e "console.log(1)"', start: 'node server.js' },
+      }),
+      'billing-svc/server.js': `
+        const http = require('node:http');
+        http.createServer((req, res) => {
+          res.writeHead(200, {'Content-Type':'application/json'});
+          res.end(JSON.stringify({ service: 'billing', path: req.url }));
+        }).listen(Number(process.env.PORT), '127.0.0.1', () => console.log('billing-svc listening'));
+      `,
+      'job-worker/package.json': JSON.stringify({
+        name: 'job-worker',
+        scripts: { test: 'node -e "console.log(1)"', worker: 'node worker.js' },
+      }),
+      'job-worker/worker.js': `
+        console.log('job-worker started in mode=' + process.env.VIBECI_WORKER_MODE);
+        setInterval(() => console.log('worker heartbeat'), 5000);
+      `,
+    });
+    const multiSvcProj = await engine.projects.connectLocalProject({ localPath: multiSvcDir, name: 'multi-service-live' });
+    const multiPv = await engine.previews.startPreview(multiSvcProj.id);
+    assert.equal(multiPv.running, true);
+    assert.ok((multiPv.services?.length ?? 0) >= 3, `Expected >= 3 supervised preview services, got ${multiPv.services?.length}`);
+    const backendsRunning = multiPv.services!.filter((s) => s.kind === 'backend_api' && s.status === 'running');
+    const workersRunning = multiPv.services!.filter((s) => s.kind === 'worker' && s.status === 'running');
+    assert.equal(backendsRunning.length, 2, 'Both backend microservices must run simultaneously on distinct ports');
+    assert.equal(workersRunning.length, 1, 'Background worker must actually launch and run in preview');
+    assert.notEqual(backendsRunning[0].port, backendsRunning[1].port, 'Microservices must use distinct loopback ports');
+
+    // Verify gateway routes to BOTH microservices AND ApplicationTestingEngine verifies worker + secondary API!
+    const authRes = await fetch(`${multiPv.previewUrl}/auth-svc/health`);
+    const authJson = (await authRes.json()) as any;
+    assert.equal(authJson.service, 'auth');
+    const billingRes = await fetch(`${multiPv.previewUrl}/billing-svc/health`);
+    const billingJson = (await billingRes.json()) as any;
+    assert.equal(billingJson.service, 'billing');
+
+    const appTestRes = await engine.appTester.runGenericTests({
+      project: multiSvcProj,
+      analysis: multiSvcProj.analysis!,
+      previewUrl: multiPv.previewUrl ?? null,
+      backendUrl: multiPv.backendUrl ?? null,
+      databaseSessions: [],
+      previewServices: multiPv.services,
+    });
+    assert.ok(appTestRes.checks.some((c) => c.category === 'worker' && c.status === 'passed'), 'Worker execution check must pass');
+    assert.ok(appTestRes.checks.some((c) => c.name.includes('Service Health Probe') && c.status === 'passed'), 'Secondary service probe must pass');
+
+    const cleanupRes = await engine.previews.stopPreview(multiSvcProj.id);
+    assert.equal(cleanupRes?.processesStopped, true, 'All multi-service preview processes (backends + worker) must terminate cleanly');
+    console.log('  PASS');
+
+    console.log('\n✅ ALL 20-FIXTURE + MULTI-SERVICE UNIVERSAL CI/CD ACCEPTANCE TESTS PASSED!');
   } finally {
     await engine.shutdown();
     try { fs.rmSync(tempRoot, { recursive: true, force: true }); } catch { /* ignore */ }

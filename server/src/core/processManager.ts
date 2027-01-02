@@ -1,6 +1,8 @@
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import net from 'node:net';
+import type { ExecutionMode, NetworkMode } from '../types.js';
 import type { SecurityEngine } from '../security/securityEngine.js';
+import { DockerSandboxAdapter } from './dockerSandboxAdapter.js';
 
 export interface CommandResult {
   exitCode: number | null;
@@ -81,6 +83,24 @@ export function buildStrictPreviewEnv(previewVars: Record<string, string | undef
     if (v !== undefined) safeEnv[k] = v;
   }
   return safeEnv;
+}
+
+export function buildStrictOfflineEnv(
+  extra?: Record<string, string | undefined>
+): Record<string, string | undefined> {
+  return {
+    ...(extra ?? {}),
+    VIBECI_STRICT_OFFLINE: 'true',
+    npm_config_offline: 'true',
+    YARN_ENABLE_NETWORK: 'false',
+    PIP_NO_INDEX: '1',
+    PIP_DISABLE_PIP_VERSION_CHECK: '1',
+    UV_OFFLINE: '1',
+    CARGO_NET_OFFLINE: 'true',
+    GOPROXY: 'off',
+    GOSUMDB: 'off',
+    NO_UPDATE_NOTIFIER: '1',
+  };
 }
 
 function buildSanitizedChildEnv(extra?: Record<string, string | undefined>): Record<string, string | undefined> {
@@ -235,8 +255,10 @@ export class ProcessManager {
   private readonly activeOneShots = new Map<string, ChildProcess>();
   private readonly activeDaemons = new Map<string, ManagedProcessHandle>();
   public readonly sandboxAvailable: boolean;
+  private readonly dockerSandbox: DockerSandboxAdapter;
 
-  constructor(private readonly security: SecurityEngine) {
+  constructor(private readonly security: SecurityEngine, dockerSandbox?: DockerSandboxAdapter) {
+    this.dockerSandbox = dockerSandbox ?? new DockerSandboxAdapter();
     this.sandboxAvailable = detectDockerAvailable();
   }
 
@@ -246,11 +268,45 @@ export class ProcessManager {
     args: string[];
     cwd: string;
     env?: Record<string, string | undefined>;
+    executionMode?: ExecutionMode;
+    networkMode?: NetworkMode;
     timeoutMs?: number;
     onChunk?: (line: string) => void;
   }): Promise<CommandResult> {
     this.security.validateCommand(options.command, options.args);
-    const { file, finalArgs } = resolveExecutable(options.command, options.args);
+    const executionMode: ExecutionMode = options.executionMode ?? 'trusted_local';
+    const networkMode: NetworkMode = options.networkMode ?? 'local';
+    const mergedEnv = networkMode === 'strict_offline' ? buildStrictOfflineEnv(options.env) : options.env;
+
+    let file: string;
+    let finalArgs: string[];
+    let spawnEnv: Record<string, string | undefined>;
+
+    if (executionMode === 'isolated_sandbox') {
+      if (!this.sandboxAvailable) {
+        throw new Error(
+          'Execution blocked: isolated_sandbox mode requires a running Docker container runtime. VibeCI refuses to silently fall back to host process execution.'
+        );
+      }
+      const spec = this.dockerSandbox.buildSandboxRunArgs({
+        command: options.command,
+        args: options.args,
+        cwd: options.cwd,
+        env: mergedEnv,
+        networkMode: 'none',
+        writableWorkspace: true,
+        sessionLabel: options.taskId,
+      });
+      file = spec.dockerBinary;
+      finalArgs = spec.dockerArgs;
+      spawnEnv = buildSanitizedChildEnv();
+    } else {
+      const resolved = resolveExecutable(options.command, options.args);
+      file = resolved.file;
+      finalArgs = resolved.finalArgs;
+      spawnEnv = buildSanitizedChildEnv(mergedEnv);
+    }
+
     const start = Date.now();
     const timeoutMs = options.timeoutMs ?? 120_000;
 
@@ -264,7 +320,7 @@ export class ProcessManager {
 
       const child = spawn(file, finalArgs, {
         cwd: options.cwd,
-        env: buildSanitizedChildEnv(options.env),
+        env: spawnEnv,
         shell: false,
         windowsHide: true,
       });
@@ -327,19 +383,55 @@ export class ProcessManager {
     cwd: string;
     env?: Record<string, string | undefined>;
     strictPreviewEnv?: boolean;
+    executionMode?: ExecutionMode;
+    networkMode?: NetworkMode;
+    portBindings?: Array<{ hostPort: number; containerPort: number }>;
     onLog?: (line: string, isError: boolean) => void;
     onExit?: (code: number | null) => void;
   }): ManagedProcessHandle {
     this.security.validateCommand(options.command, options.args);
+    const executionMode: ExecutionMode = options.executionMode ?? 'trusted_local';
+    const networkMode: NetworkMode = options.networkMode ?? 'local';
+    const mergedEnv = networkMode === 'strict_offline' ? buildStrictOfflineEnv(options.env) : options.env;
+
     const existing = this.activeDaemons.get(options.id);
     if (existing) void existing.stop();
 
-    const { file, finalArgs } = resolveExecutable(options.command, options.args);
+    let file: string;
+    let finalArgs: string[];
+    let spawnEnv: Record<string, string | undefined>;
+
+    if (executionMode === 'isolated_sandbox') {
+      if (!this.sandboxAvailable) {
+        throw new Error(
+          'Managed preview process blocked: isolated_sandbox mode requires a running Docker container runtime. Host child-process execution is refused.'
+        );
+      }
+      const spec = this.dockerSandbox.buildSandboxRunArgs({
+        command: options.command,
+        args: options.args,
+        cwd: options.cwd,
+        env: mergedEnv,
+        networkMode: networkMode === 'strict_offline' ? 'none' : 'bridge',
+        writableWorkspace: true,
+        sessionLabel: options.id,
+        portBindings: options.portBindings,
+      });
+      file = spec.dockerBinary;
+      finalArgs = spec.dockerArgs;
+      spawnEnv = buildSanitizedChildEnv();
+    } else {
+      const resolved = resolveExecutable(options.command, options.args);
+      file = resolved.file;
+      finalArgs = resolved.finalArgs;
+      spawnEnv = options.strictPreviewEnv
+        ? buildStrictPreviewEnv(mergedEnv ?? {})
+        : buildSanitizedChildEnv(mergedEnv);
+    }
+
     const child = spawn(file, finalArgs, {
       cwd: options.cwd,
-      env: options.strictPreviewEnv
-        ? buildStrictPreviewEnv(options.env ?? {})
-        : buildSanitizedChildEnv(options.env),
+      env: spawnEnv,
       shell: false,
       windowsHide: true,
     });

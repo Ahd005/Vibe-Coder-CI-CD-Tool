@@ -241,7 +241,141 @@ async function main() {
     await engine.previews.stopPreview(p13.id);
     console.log('  PASS');
 
-    console.log('\n✅ ALL 14 MANDATORY FALSE-GREEN REGRESSION TESTS PASSED!');
+    // 15. Workflow browser step unavailable -> NEVER 'passed' (must report 'unavailable'!)
+    console.log('FG-TEST 15: Workflow with browser steps when browser unavailable -> unavailable (never passed)...');
+    const wfBrowserDir = path.join(tempRoot, 'fg-wf-browser');
+    writeFiles(wfBrowserDir, {
+      'index.html': '<!doctype html><html><body><h1>Demo Portal</h1><button id="go-btn" onclick="document.getElementById(\'msg\').textContent=\'Confirmed!\'">Go</button><p id="msg">Idle</p></body></html>',
+    });
+    const p15 = await engine.projects.connectLocalProject({ localPath: wfBrowserDir, name: 'fg-wf-browser' });
+    const pv15 = await engine.previews.startPreview(p15.id);
+    const wfUnavail = await engine.workflows.saveWorkflow(p15.id, {
+      domainPack: 'generic',
+      name: 'Browser Navigation & Click Check',
+      description: 'Must execute in Playwright.',
+      preconditions: [],
+      steps: [
+        { id: 'b1', kind: 'browser_navigate', label: 'Open home', path: '/' },
+        { id: 'b2', kind: 'browser_click', label: 'Click Go', selector: '#go-btn' },
+        { id: 'b3', kind: 'browser_assert_text', label: 'Verify Confirmed!', expectedText: 'Confirmed!' },
+      ],
+      expectedResults: ['Confirmed! rendered'],
+      cleanupProcedure: 'none',
+      riskLevel: 'low',
+      mandatory: true,
+      approved: true,
+      proposedByAi: false,
+    });
+    const res15Unavail = await engine.workflows.runWorkflow({
+      projectId: p15.id,
+      workflow: wfUnavail,
+      targetBaseUrl: pv15.previewUrl!,
+      simulateBrowserUnavailable: true,
+    });
+    assert.equal(res15Unavail.status, 'unavailable', `Skipped/unavailable browser workflow MUST NOT pass; got ${res15Unavail.status}`);
+
+    // Real Playwright execution of the SAME browser workflow MUST genuinely pass!
+    const res15Real = await engine.workflows.runWorkflow({
+      projectId: p15.id,
+      workflow: wfUnavail,
+      targetBaseUrl: pv15.previewUrl!,
+    });
+    assert.equal(res15Real.status, 'passed', `Real Playwright workflow should pass; got ${res15Real.status}: ${res15Real.summary}`);
+    assert.equal(res15Real.stepResults.filter((s) => s.status === 'passed').length, 3);
+    console.log('  PASS');
+
+    // 16. Missing selector in browser workflow -> MUST FAIL (never silently skipped!)
+    console.log('FG-TEST 16: Missing selector in browser workflow -> failed (never silently skipped)...');
+    const wfMissingSel = await engine.workflows.saveWorkflow(p15.id, {
+      domainPack: 'generic',
+      name: 'Missing Selector Workflow',
+      description: 'Selector does not exist on page.',
+      preconditions: [],
+      steps: [
+        { id: 'm1', kind: 'browser_navigate', label: 'Open home', path: '/' },
+        { id: 'm2', kind: 'browser_click', label: 'Click Missing Element', selector: '#does-not-exist-anywhere' },
+      ],
+      expectedResults: [],
+      cleanupProcedure: 'none',
+      riskLevel: 'low',
+      mandatory: false,
+      approved: true,
+      proposedByAi: false,
+    });
+    const res16 = await engine.workflows.runWorkflow({
+      projectId: p15.id,
+      workflow: wfMissingSel,
+      targetBaseUrl: pv15.previewUrl!,
+    });
+    assert.equal(res16.status, 'failed', `Missing selector MUST fail workflow, got ${res16.status}`);
+    assert.ok(res16.stepResults.some((s) => s.status === 'failed' && /selector not found/i.test(s.detail)));
+    await engine.previews.stopPreview(p15.id);
+    console.log('  PASS');
+
+    // 17. Localhost external DB URL without Docker -> connection_configured (NOT isolation_verified / isolated_ready!)
+    console.log('FG-TEST 17: Localhost external DB URL without Docker -> connection_configured, isolationVerified=false...');
+    const localPgRef = engine.credentials.storeSecret('postgresql://dev:dev@127.0.0.1:5432/my_local_db', { storageMode: 'session_only' }).ref;
+    await engine.projects.updateConfiguration(p5.id, { databaseRefs: { postgresql: localPgRef }, disposableTestDbConfirmed: false });
+    const p5Local = (await engine.projects.getProject(p5.id))!;
+    const evalLocalPg = engine.previews.dbIsolation.evaluateIsolation(p5Local, p5Local.analysis!, false);
+    assert.equal(evalLocalPg.sessions[0].status, 'connection_configured', 'Loopback external DB must be connection_configured, not isolated_ready');
+    assert.equal(evalLocalPg.sessions[0].isolationVerified, false, 'Loopback external DB without Docker must NOT claim isolationVerified=true');
+    assert.equal(evalLocalPg.isolated, false, 'Unconfirmed loopback external DB must fail closed for write-enabled preview');
+    console.log('  PASS');
+
+    // 18. Security scanner parses pyproject.toml, pom.xml, .csproj, composer.json (NEVER false not_applicable!)
+    console.log('FG-TEST 18: Security scanner parses pyproject.toml, pom.xml, *.csproj, composer.json (never false not_applicable)...');
+    const pyProjDir = path.join(tempRoot, 'fg-pyproject');
+    writeFiles(pyProjDir, {
+      'pyproject.toml': `[project]\nname = "demo"\ndependencies = [\n  "fastapi>=0.115.0",\n  "urllib3==1.26.4",\n]\n`,
+      'main.py': 'from fastapi import FastAPI\napp = FastAPI()\n',
+    });
+    const p18Py = await engine.projects.connectLocalProject({ localPath: pyProjDir, name: 'fg-pyproject' });
+    const invPy = engine.securityScanner.extractDeclaredPackages(pyProjDir, 'python');
+    assert.ok(invPy.packages.some((p) => p.name === 'fastapi') && invPy.packages.some((p) => p.name === 'urllib3'), 'Must extract PEP 621 pyproject.toml dependencies');
+    const secPy = await engine.securityScanner.scanProject({ projectRoot: pyProjDir, analysis: p18Py.analysis!, networkMode: 'strict_offline' });
+    const pyScanner = secPy.scanners.find((s) => s.ecosystem === 'python');
+    assert.ok(pyScanner && pyScanner.status !== 'not_applicable', `pyproject.toml project must NOT be marked not_applicable; got ${pyScanner?.status}`);
+
+    const multiEcoDir = path.join(tempRoot, 'fg-multi-manifests');
+    writeFiles(multiEcoDir, {
+      'pom.xml': '<project><dependencies><dependency><groupId>org.springframework</groupId><artifactId>spring-core</artifactId><version>6.1.0</version></dependency></dependencies></project>',
+      'App.csproj': '<Project><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="13.0.3" /></ItemGroup></Project>',
+      'composer.json': JSON.stringify({ require: { php: '^8.2', 'laravel/framework': '^11.0' } }),
+    });
+    assert.ok(engine.securityScanner.extractDeclaredPackages(multiEcoDir, 'java').packages.some((p) => p.name.includes('spring-core')));
+    assert.ok(engine.securityScanner.extractDeclaredPackages(multiEcoDir, 'dotnet').packages.some((p) => p.name === 'Newtonsoft.Json'));
+    assert.ok(engine.securityScanner.extractDeclaredPackages(multiEcoDir, 'php').packages.some((p) => p.name === 'laravel/framework'));
+    console.log('  PASS');
+
+    // 19. isolated_sandbox refuses silent host fallback when Docker absent & builds hardened --network none Docker args
+    console.log('FG-TEST 19: isolated_sandbox fail-closed refusal + hardened Docker command builder & strict_offline env...');
+    const sandboxArgs = engine.dockerSandbox.buildSandboxRunArgs({
+      command: 'npm',
+      args: ['test'],
+      cwd: noTestDir,
+      networkMode: 'none',
+      readOnlyRoot: true,
+    });
+    assert.ok(sandboxArgs.dockerArgs.includes('--network') && sandboxArgs.dockerArgs.includes('none'));
+    assert.ok(sandboxArgs.dockerArgs.includes('--cap-drop') && sandboxArgs.dockerArgs.includes('ALL'));
+    assert.ok(sandboxArgs.dockerArgs.includes('--read-only'));
+    if (!engine.processManager.sandboxAvailable) {
+      await assert.rejects(
+        () =>
+          engine.processManager.runCommand({
+            taskId: 'sandbox-refuse-test',
+            command: 'node',
+            args: ['-e', 'console.log(1)'],
+            cwd: noTestDir,
+            executionMode: 'isolated_sandbox',
+          }),
+        /isolated_sandbox mode requires a running Docker/i
+      );
+    }
+    console.log('  PASS');
+
+    console.log('\n✅ ALL 19 MANDATORY FALSE-GREEN & ISOLATION REGRESSION TESTS PASSED!');
   } finally {
     await engine.shutdown();
     try { fs.rmSync(tempRoot, { recursive: true, force: true }); } catch { /* ignore */ }

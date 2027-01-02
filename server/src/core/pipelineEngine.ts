@@ -191,6 +191,17 @@ export class PipelineEngine {
     const executeNode = async (
       node: PlannedStageNode
     ): Promise<{ status: StageStatus; exitCode: number | null; logs: string; summary: string; nextAction?: string }> => {
+      // Missing/inapplicable stages should always report their true status (not hidden behind prerequisite blocking)
+      if (node.precomputedStatus === 'not_configured' || node.precomputedStatus === 'not_applicable') {
+        return {
+          status: node.precomputedStatus,
+          exitCode: null,
+          logs: node.precomputedLogs ?? '',
+          summary: node.precomputedSummary ?? node.precomputedStatus,
+          nextAction: node.precomputedNextAction,
+        };
+      }
+
       // Check failed/blocked dependencies first
       for (const depId of node.dependencies) {
         const depSt = completedStatus.get(depId);
@@ -219,8 +230,8 @@ export class PipelineEngine {
         const profile = analysis.profile;
         const lines: string[] = [
           `Project root: ${project.localPath}`,
-          `Execution mode: ${project.executionMode} (container sandbox available: ${this.processManager.sandboxAvailable ? 'yes' : 'no'})`,
-          `Network mode: ${networkMode}`,
+          `Execution mode: ${project.executionMode} (${project.executionMode === 'isolated_sandbox' ? 'Docker container isolation' : 'Host child process — NOT an OS sandbox'}; Docker available: ${this.processManager.sandboxAvailable ? 'yes' : 'no'})`,
+          `Network mode: ${networkMode}${networkMode === 'strict_offline' && project.executionMode === 'trusted_local' ? ' (offline package-manager env vars enforced; OS-level network egress block requires Docker isolated_sandbox)' : ''}`,
           `Architecture: ${profile?.architecture.primary ?? 'unknown'} | Domain hint: ${profile?.businessDomain.primary ?? 'generic'}`,
           `Components: ${(profile?.components ?? []).map((c) => `${c.name}[${c.adapterId}:${c.supportStatus}]`).join(', ') || 'none'}`,
           `Databases: ${analysis.databases.join(', ') || 'None'}`,
@@ -233,7 +244,7 @@ export class PipelineEngine {
           status: 'passed',
           exitCode: 0,
           logs: lines.join('\n'),
-          summary: `Validated ${analysis.fileCount} files across ${profile?.components.length ?? 0} component(s) (${networkMode}).`,
+          summary: `Validated ${analysis.fileCount} files across ${profile?.components.length ?? 0} component(s) (${project.executionMode}, ${networkMode}).`,
         };
       }
 
@@ -279,6 +290,15 @@ export class PipelineEngine {
       }
 
       const cmd = node.command!;
+      if (node.stageType === 'install' && networkMode === 'strict_offline') {
+        return {
+          status: 'blocked',
+          exitCode: null,
+          logs: `Dependency installation (${cmd.command} ${cmd.args.join(' ')}) blocked because project is in strict_offline mode.`,
+          summary: 'Blocked in strict_offline mode (dependency install requires network registry).',
+          nextAction: 'Switch networkMode to local or pre-populate local dependency cache before installing.',
+        };
+      }
       if (node.requiresApproval) {
         try {
           await this.permissions.requireExplicitApproval({
@@ -307,6 +327,8 @@ export class PipelineEngine {
         args: cmd.args,
         cwd: cmd.cwd,
         env: { CI: 'true', NODE_ENV: cmd.stageType === 'test' ? 'test' : undefined },
+        executionMode: project.executionMode,
+        networkMode,
         timeoutMs: 180_000,
         onChunk: (chunk) => {
           this.emit({ type: 'log_chunk', projectId: project.id, runId, stageId: node.id, payload: { chunk } });

@@ -62,7 +62,8 @@ export class VibeCiEngine {
     this.security = new SecurityEngine(this.credentials);
     this.permissions = new PermissionManager(this.repo);
     this.concurrency = new ConcurrencyController();
-    this.processManager = new ProcessManager(this.security);
+    this.dockerSandbox = new DockerSandboxAdapter();
+    this.processManager = new ProcessManager(this.security, this.dockerSandbox);
     this.securityScanner = new LocalSecurityScanner(this.repo, this.security, this.processManager);
     this.adapters = new AdapterRegistry();
     this.analyser = new ProjectAnalyser(this.security, this.adapters);
@@ -84,7 +85,8 @@ export class VibeCiEngine {
       this.processManager,
       this.projects,
       this.diagnostics,
-      this.credentials
+      this.credentials,
+      this.dockerSandbox
     );
     this.ai = new AiIntegrationManager(
       this.repo,
@@ -115,9 +117,8 @@ export class VibeCiEngine {
     );
     this.reports = new ReportGenerator(this.security);
     this.browserAgent = new BrowserTestingAgent(this.repo, this.security, this.diagnostics);
-    this.dockerSandbox = new DockerSandboxAdapter();
-    this.appTester = new ApplicationTestingEngine();
-    this.workflows = new WorkflowTestingEngine(this.repo);
+    this.appTester = new ApplicationTestingEngine(this.processManager);
+    this.workflows = new WorkflowTestingEngine(this.repo, this.browserAgent);
     this.qualityAgent = new QualityAgent(
       this.repo,
       this.projects,

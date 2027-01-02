@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import type {
   DomainPackId,
+  VerificationDimensionStatus,
   WorkflowDefinition,
   WorkflowExecutionResult,
   WorkflowStep,
 } from '../types.js';
 import type { VibeRepository } from '../db/repository.js';
+import type { BrowserTestingAgent } from './browserTestingAgent.js';
 
 export interface DomainPackMeta {
   id: DomainPackId;
@@ -210,7 +212,10 @@ export const OPTIONAL_DOMAIN_PACKS: Record<DomainPackId, DomainPackMeta> = {
 };
 
 export class WorkflowTestingEngine {
-  constructor(private readonly repo: VibeRepository) {}
+  constructor(
+    private readonly repo: VibeRepository,
+    private readonly browserAgent?: BrowserTestingAgent
+  ) {}
 
   public listDomainPacks(): DomainPackMeta[] {
     return Object.values(OPTIONAL_DOMAIN_PACKS);
@@ -280,38 +285,89 @@ export class WorkflowTestingEngine {
   }
 
   /**
-   * Proposes a custom workflow test from a natural-language business rule (always unapproved until developer approves!).
+   * Proposes an executable, intent-aware workflow test from a natural-language business rule.
+   * Always created with `approved: false` until the developer explicitly reviews and approves it.
    */
   public async proposeWorkflowFromNaturalLanguage(
     projectId: string,
     instruction: string,
     domainPack: DomainPackId = 'generic'
   ): Promise<WorkflowDefinition> {
-    const steps: WorkflowStep[] = [
-      {
-        id: 'prop-1',
-        kind: 'http_request',
-        label: 'Verify application health before workflow',
-        method: 'GET',
-        path: '/api/health',
-        expectedStatus: 200,
-      },
-      {
-        id: 'prop-2',
-        kind: 'browser_navigate',
-        label: 'Open application entrypoint',
-        path: '/',
-      },
-    ];
+    const lower = instruction.toLowerCase();
+    const steps: WorkflowStep[] = [];
+    const expectedResults: string[] = [instruction];
+    let inferredPack: DomainPackId = domainPack;
+
+    if (/double[- ]?book|slot|reserv|appoint|schedul/i.test(lower)) {
+      inferredPack = domainPack === 'generic' ? 'booking' : domainPack;
+      steps.push(
+        { id: 'prop-1', kind: 'http_request', label: 'Inspect available slots', method: 'GET', path: '/api/availability', expectedStatus: 200 },
+        { id: 'prop-2', kind: 'http_request', label: 'Reserve synthetic time slot', method: 'POST', path: '/api/bookings', body: { slot: '2027-03-01T10:00:00Z', customer: 'Preview Guest' }, expectedStatus: 201 },
+        { id: 'prop-3', kind: 'http_request', label: 'Reject duplicate booking for same slot (409)', method: 'POST', path: '/api/bookings', body: { slot: '2027-03-01T10:00:00Z', customer: 'Conflict Guest' }, expectedStatus: 409 }
+      );
+      expectedResults.push('First synthetic booking returns 201 Created', 'Overlapping duplicate slot returns 409 Conflict');
+    } else if (/login|sign\s*in|auth|register|sign\s*up|account/i.test(lower)) {
+      steps.push(
+        { id: 'prop-1', kind: 'browser_navigate', label: 'Open application entrypoint', path: '/' },
+        { id: 'prop-2', kind: 'browser_fill', label: 'Enter synthetic test email', selector: 'input[type="email"], input[name="email"]', value: 'vibe.tester@preview.local' },
+        { id: 'prop-3', kind: 'browser_fill', label: 'Enter synthetic test password', selector: 'input[type="password"], input[name="password"]', value: 'PreviewPass123!' },
+        { id: 'prop-4', kind: 'browser_click', label: 'Submit authentication form', selector: 'button[type="submit"], button:has-text("Sign In"), button:has-text("Log In"), button:has-text("Register")' }
+      );
+      expectedResults.push('Authentication form submits cleanly using synthetic preview credentials');
+    } else if (/cart|checkout|order|purchase|pay/i.test(lower)) {
+      inferredPack = domainPack === 'generic' ? 'ecommerce' : domainPack;
+      steps.push(
+        { id: 'prop-1', kind: 'browser_navigate', label: 'Open storefront homepage', path: '/' },
+        { id: 'prop-2', kind: 'browser_click', label: 'Add synthetic item to cart', selector: '[data-testid="add-to-cart"], button:has-text("Add to Cart"), button:has-text("Add to Bag")' },
+        { id: 'prop-3', kind: 'browser_click', label: 'Submit isolated sandbox checkout', selector: '[data-testid="checkout-submit"], button:has-text("Checkout"), button:has-text("Place Order")' }
+      );
+      expectedResults.push('Checkout succeeds in isolated preview DB with sandbox payment (zero real charge)');
+    } else if (/lead|crm|customer|contact|deal/i.test(lower)) {
+      inferredPack = domainPack === 'generic' ? 'crm' : domainPack;
+      steps.push(
+        { id: 'prop-1', kind: 'http_request', label: 'Create synthetic CRM record', method: 'POST', path: '/api/leads', body: { name: 'Synthetic Lead', email: 'lead@preview.local', status: 'new' }, expectedStatus: 201 },
+        { id: 'prop-2', kind: 'http_request', label: 'Verify CRM list includes created record', method: 'GET', path: '/api/leads', expectedStatus: 200 }
+      );
+      expectedResults.push('Synthetic CRM record persists in isolated preview database');
+    } else if (/course|student|enroll|class|grade/i.test(lower)) {
+      inferredPack = domainPack === 'generic' ? 'education' : domainPack;
+      steps.push(
+        { id: 'prop-1', kind: 'http_request', label: 'List courses', method: 'GET', path: '/api/courses', expectedStatus: 200 },
+        { id: 'prop-2', kind: 'http_request', label: 'Enroll synthetic student', method: 'POST', path: '/api/enrollments', body: { studentEmail: 'student@preview.local', courseId: 'demo-101' }, expectedStatus: 201 }
+      );
+      expectedResults.push('Synthetic student enrollment succeeds in isolated preview database');
+    } else if (/stock|inventory|warehouse|sku/i.test(lower)) {
+      inferredPack = domainPack === 'generic' ? 'inventory' : domainPack;
+      steps.push(
+        { id: 'prop-1', kind: 'http_request', label: 'Inspect inventory levels', method: 'GET', path: '/api/inventory', expectedStatus: 200 },
+        { id: 'prop-2', kind: 'http_request', label: 'Verify negative stock adjustment is rejected', method: 'POST', path: '/api/inventory/adjust', body: { sku: 'PREVIEW-SKU-1', delta: -99999 }, expectedStatus: 400 }
+      );
+      expectedResults.push('Negative stock mutation rejected cleanly');
+    } else {
+      steps.push(
+        { id: 'prop-1', kind: 'http_request', label: 'Verify application health endpoint', method: 'GET', path: '/api/health', expectedStatus: 200 },
+        { id: 'prop-2', kind: 'browser_navigate', label: 'Open primary page', path: '/' }
+      );
+      const quoted = instruction.match(/["']([^"']{2,60})["']/);
+      if (quoted) {
+        steps.push({
+          id: 'prop-3',
+          kind: 'browser_assert_text',
+          label: `Assert page renders "${quoted[1]}"`,
+          expectedText: quoted[1],
+        });
+      }
+    }
+
     return await this.saveWorkflow(projectId, {
-      domainPack,
+      domainPack: inferredPack,
       name: `Proposed: ${instruction.slice(0, 64)}`,
-      description: `Developer rule: ${instruction}. Review and edit steps before approving execution.`,
-      preconditions: ['Isolated Safe Preview running', 'Synthetic test data only'],
+      description: `Developer rule: ${instruction}. Review and edit steps, selectors, and endpoints before approving execution.`,
+      preconditions: ['Isolated Safe Preview running', 'Synthetic test data only (never production data)'],
       steps,
-      expectedResults: [instruction],
-      cleanupProcedure: 'Discard isolated preview DB on stop.',
-      riskLevel: /delete|pay|charge|transfer|drop/i.test(instruction) ? 'high' : 'low',
+      expectedResults,
+      cleanupProcedure: 'Discard isolated preview database and temporary storage on preview stop.',
+      riskLevel: /delete|pay|charge|transfer|drop|billing/i.test(instruction) ? 'high' : 'low',
       mandatory: false,
       approved: false,
       proposedByAi: true,
@@ -327,13 +383,16 @@ export class WorkflowTestingEngine {
   }
 
   /**
-   * Executes an approved HTTP-based workflow against the isolated local preview URL.
-   * Refuses to execute unapproved workflows (blocks them honestly!).
+   * Executes an approved HTTP + Browser workflow against the isolated local preview URL.
+   * - Refuses to execute unapproved workflows (status: 'blocked').
+   * - Actually executes browser steps via Playwright BrowserTestingAgent (never silently skipped!).
+   * - ANTI-FALSE-GREEN: A skipped, unavailable, or missing-selector step NEVER produces status 'passed'.
    */
   public async runWorkflow(params: {
     projectId: string;
     workflow: WorkflowDefinition;
     targetBaseUrl: string | null;
+    simulateBrowserUnavailable?: boolean;
   }): Promise<WorkflowExecutionResult> {
     const runId = `WFR-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
     const startedAt = new Date().toISOString();
@@ -342,7 +401,7 @@ export class WorkflowTestingEngine {
     const evidence: string[] = [];
 
     if (!params.workflow.approved) {
-      const blocked: WorkflowExecutionResult = {
+      return {
         id: runId,
         workflowId: params.workflow.id,
         workflowName: params.workflow.name,
@@ -355,7 +414,6 @@ export class WorkflowTestingEngine {
         evidence: ['Workflow requires explicit developer approval before execution.'],
         summary: `Blocked: workflow "${params.workflow.name}" has not been approved by the developer.`,
       };
-      return blocked;
     }
 
     if (!params.targetBaseUrl) {
@@ -374,12 +432,31 @@ export class WorkflowTestingEngine {
       };
     }
 
-    const base = params.targetBaseUrl.replace(/\/$/, '');
-    let anyFailed = false;
+    if (params.workflow.steps.length === 0) {
+      return {
+        id: runId,
+        workflowId: params.workflow.id,
+        workflowName: params.workflow.name,
+        domainPack: params.workflow.domainPack,
+        status: 'not_configured',
+        startedAt,
+        endedAt: new Date().toISOString(),
+        durationMs: 0,
+        stepResults: [],
+        evidence: ['Workflow defines zero steps; cannot report passed.'],
+        summary: `Not configured: workflow "${params.workflow.name}" has no executable steps.`,
+      };
+    }
 
-    for (const step of params.workflow.steps) {
-      const s0 = Date.now();
+    const base = params.targetBaseUrl.replace(/\/$/, '');
+
+    // Execute sequential contiguous chunks: HTTP steps directly, browser steps inside a real Playwright session!
+    let idx = 0;
+    while (idx < params.workflow.steps.length) {
+      const step = params.workflow.steps[idx];
+
       if (step.kind === 'http_request') {
+        const s0 = Date.now();
         const url = `${base}${step.path?.startsWith('/') ? step.path : `/${step.path || ''}`}`;
         try {
           const res = await fetch(url, {
@@ -390,40 +467,119 @@ export class WorkflowTestingEngine {
           });
           const expected = step.expectedStatus ?? 200;
           const ok = res.status === expected;
-          if (!ok) anyFailed = true;
           const detail = `${step.method || 'GET'} ${step.path} -> HTTP ${res.status} (expected ${expected})`;
           evidence.push(detail);
-          stepResults.push({ stepId: step.id, label: step.label, status: ok ? 'passed' : 'failed', detail, durationMs: Date.now() - s0 });
+          stepResults.push({
+            stepId: step.id,
+            label: step.label,
+            status: ok ? 'passed' : 'failed',
+            detail,
+            durationMs: Date.now() - s0,
+          });
         } catch (err) {
-          anyFailed = true;
-          stepResults.push({ stepId: step.id, label: step.label, status: 'failed', detail: (err as Error).message, durationMs: Date.now() - s0 });
+          stepResults.push({
+            stepId: step.id,
+            label: step.label,
+            status: 'failed',
+            detail: (err as Error).message,
+            durationMs: Date.now() - s0,
+          });
         }
-      } else {
-        // Browser steps are executed by BrowserTestingAgent when Playwright runs
-        stepResults.push({
-          stepId: step.id,
-          label: step.label,
-          status: 'skipped',
-          detail: 'Browser step delegated to Playwright BrowserTestingAgent.',
-          durationMs: 0,
-        });
+        idx++;
+        continue;
       }
+
+      if (
+        step.kind === 'browser_navigate' ||
+        step.kind === 'browser_fill' ||
+        step.kind === 'browser_click' ||
+        step.kind === 'browser_assert_text'
+      ) {
+        // Batch consecutive browser steps into one real Playwright session so state (navigation, form inputs, cookies) persists across steps!
+        const browserBatch: WorkflowStep[] = [];
+        while (
+          idx < params.workflow.steps.length &&
+          ['browser_navigate', 'browser_fill', 'browser_click', 'browser_assert_text'].includes(params.workflow.steps[idx].kind)
+        ) {
+          browserBatch.push(params.workflow.steps[idx]);
+          idx++;
+        }
+
+        if (this.browserAgent) {
+          const browserRes = await this.browserAgent.executeWorkflowBrowserSteps({
+            targetUrl: base,
+            steps: browserBatch,
+            simulateUnavailable: params.simulateBrowserUnavailable,
+          });
+          for (const br of browserRes) {
+            evidence.push(`[browser] ${br.label}: ${br.status} (${br.detail})`);
+            stepResults.push(br);
+          }
+        } else {
+          for (const bs of browserBatch) {
+            const detail = 'Playwright browser runner is not wired/available; browser step did not execute.';
+            evidence.push(`[browser] ${bs.label}: unavailable`);
+            stepResults.push({
+              stepId: bs.id,
+              label: bs.label,
+              status: 'unavailable',
+              detail,
+              durationMs: 0,
+            });
+          }
+        }
+        continue;
+      }
+
+      // Any unknown or unimplemented step kind MUST NOT silently pass!
+      stepResults.push({
+        stepId: step.id,
+        label: step.label,
+        status: 'skipped',
+        detail: `Step kind "${step.kind}" is not executable by the workflow runner.`,
+        durationMs: 0,
+      });
+      idx++;
     }
+
+    // STRICT ANTI-FALSE-GREEN AGGREGATION:
+    // - Any failed step -> 'failed'
+    // - Any unavailable step -> 'unavailable'
+    // - Any skipped step -> 'incomplete' (NEVER 'passed'!)
+    // - Only 'passed' when EVERY step actually executed and passed!
+    const failedCount = stepResults.filter((s) => s.status === 'failed').length;
+    const unavailableCount = stepResults.filter((s) => s.status === 'unavailable').length;
+    const skippedCount = stepResults.filter((s) => s.status === 'skipped').length;
+    const passedCount = stepResults.filter((s) => s.status === 'passed').length;
+
+    let status: VerificationDimensionStatus;
+    if (failedCount > 0) status = 'failed';
+    else if (unavailableCount > 0) status = 'unavailable';
+    else if (skippedCount > 0) status = 'incomplete';
+    else if (passedCount === 0) status = 'not_run';
+    else status = 'passed';
+
+    const summary =
+      status === 'failed'
+        ? `Workflow "${params.workflow.name}" failed (${failedCount} failed, ${passedCount} passed).`
+        : status === 'unavailable'
+        ? `Workflow "${params.workflow.name}" unavailable (${unavailableCount} step(s) could not execute because browser runtime is unavailable).`
+        : status === 'incomplete'
+        ? `Workflow "${params.workflow.name}" incomplete (${skippedCount} required step(s) were skipped; cannot report passed).`
+        : `Workflow "${params.workflow.name}" passed (${passedCount}/${stepResults.length} executed step(s)).`;
 
     const result: WorkflowExecutionResult = {
       id: runId,
       workflowId: params.workflow.id,
       workflowName: params.workflow.name,
       domainPack: params.workflow.domainPack,
-      status: anyFailed ? 'failed' : 'passed',
+      status,
       startedAt,
       endedAt: new Date().toISOString(),
       durationMs: Date.now() - startMs,
       stepResults,
       evidence,
-      summary: anyFailed
-        ? `Workflow "${params.workflow.name}" failed (${stepResults.filter((s) => s.status === 'failed').length} failed step(s)).`
-        : `Workflow "${params.workflow.name}" passed (${stepResults.filter((s) => s.status === 'passed').length} executed step(s)).`,
+      summary,
     };
 
     await this.repo.run(

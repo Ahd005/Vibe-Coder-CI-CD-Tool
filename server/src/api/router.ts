@@ -316,6 +316,8 @@ export async function startLocalApiServer(options: {
               networkMode: body.networkMode ? (String(body.networkMode) as never) : undefined,
               trustedScriptsApproved:
                 body.trustedScriptsApproved !== undefined ? Boolean(body.trustedScriptsApproved) : undefined,
+              disposableTestDbConfirmed:
+                body.disposableTestDbConfirmed !== undefined ? Boolean(body.disposableTestDbConfirmed) : undefined,
               deploymentPort:
                 body.deploymentPort !== undefined ? (body.deploymentPort ? Number(body.deploymentPort) : null) : undefined,
             });
@@ -365,6 +367,8 @@ export async function startLocalApiServer(options: {
             const stored = engine.credentials.storeSecret(testUrl, { storageMode: 'os_vault' });
             const cfg = await engine.projects.updateConfiguration(projectId, {
               databaseRefs: { [engineName]: stored.ref },
+              disposableTestDbConfirmed:
+                body.disposableTestDbConfirmed !== undefined ? Boolean(body.disposableTestDbConfirmed) : undefined,
             });
             return sendJson(res, 200, { config: cfg, storedRef: stored.ref }, mask);
           }

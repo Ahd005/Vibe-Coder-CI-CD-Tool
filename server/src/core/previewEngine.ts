@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import type {
   DatabaseSessionRecord,
   ExecutionMode,
+  ManagedPreviewServiceSummary,
   PreviewCleanupResult,
   PreviewDataInspectorSnapshot,
   PreviewEnvironmentManifest,
@@ -21,6 +22,7 @@ import type { ProcessManager, ManagedProcessHandle } from './processManager.js';
 import { findFreePort, isPidAlive, killProcessTree, verifyProcessIdentity } from './processManager.js';
 import type { ProjectManager } from './projectManager.js';
 import type { DiagnosticEngine } from './diagnosticEngine.js';
+import type { DockerSandboxAdapter } from './dockerSandboxAdapter.js';
 import { DatabaseIsolationManager } from './databaseIsolationManager.js';
 import { PreviewEnvironmentBuilder } from './previewEnvironmentBuilder.js';
 import { PreviewServiceAdapters, type PreviewSandboxHandle } from './previewServiceAdapters.js';
@@ -28,6 +30,20 @@ import { PreviewSafetyGuard } from './previewSafetyGuard.js';
 import { PreviewGateway, type PreviewGatewayHandle } from './previewGateway.js';
 
 const SAFETY_BANNER = 'LOCAL PREVIEW – ISOLATED DATA – NO PRODUCTION EFFECTS';
+
+interface ActiveManagedService {
+  id: string;
+  componentId: string;
+  name: string;
+  kind: 'frontend' | 'backend_api' | 'static' | 'worker' | 'scheduled_job';
+  command: string;
+  port: number | null;
+  url: string | null;
+  routePrefix: string | null;
+  handle?: ManagedProcessHandle;
+  staticServer?: http.Server;
+  exitedCode: number | null;
+}
 
 interface ActivePreview {
   sessionId: string;
@@ -43,6 +59,8 @@ interface ActivePreview {
   staticServer?: http.Server;
   backendHandle?: ManagedProcessHandle;
   frontendHandle?: ManagedProcessHandle;
+  services: ActiveManagedService[];
+  dbCleanup?: () => boolean;
   backendPidOverride?: number | null;
   frontendPidOverride?: number | null;
   backendPort: number | null;
@@ -114,9 +132,10 @@ export class PreviewEngine {
     private readonly processManager: ProcessManager,
     private readonly projects: ProjectManager,
     private readonly diagnostics: DiagnosticEngine,
-    credentials?: CredentialStore
+    credentials?: CredentialStore,
+    private readonly dockerAdapter?: DockerSandboxAdapter
   ) {
-    this.dbIsolation = new DatabaseIsolationManager(security, credentials);
+    this.dbIsolation = new DatabaseIsolationManager(security, credentials, dockerAdapter);
     this.builder = new PreviewEnvironmentBuilder(security);
     this.serviceAdapters = new PreviewServiceAdapters(security);
     this.safetyGuard = new PreviewSafetyGuard(this.dbIsolation, this.builder);
@@ -125,6 +144,37 @@ export class PreviewEngine {
 
   public getActiveDatabaseSessions(projectId: string): DatabaseSessionRecord[] {
     return this.previews.get(projectId)?.databaseSessions ?? [];
+  }
+
+  public getActiveServicesSummary(projectId: string): ManagedPreviewServiceSummary[] {
+    const active = this.previews.get(projectId);
+    if (!active) return [];
+    return active.services.map((s) => {
+      const alive = s.staticServer
+        ? s.staticServer.listening
+        : s.handle
+        ? s.handle.isRunning()
+        : false;
+      const status: ManagedPreviewServiceSummary['status'] = alive
+        ? 'running'
+        : s.exitedCode === 0
+        ? 'exited_ok'
+        : 'crashed';
+      return {
+        id: s.id,
+        componentId: s.componentId,
+        name: s.name,
+        kind: s.kind,
+        command: s.command,
+        port: s.port,
+        url: s.url,
+        routePrefix: s.routePrefix,
+        pid: s.handle?.pid ?? null,
+        status,
+        healthy: status === 'running' || (s.kind === 'worker' && status === 'exited_ok' && (s.handle?.errors.length ?? 0) === 0),
+        recentLogs: (s.handle?.logs ?? []).slice(-30),
+      };
+    });
   }
 
   public async getReadiness(projectId: string): Promise<PreviewReadinessReport> {
@@ -173,8 +223,9 @@ export class PreviewEngine {
     // 1. Create isolated disposable workspace snapshot (current working tree, zero hard links, excludes .env/keys/DBs)
     const { workspaceDir, storageDir, exclusionReport } = this.builder.createIsolatedWorkspace(project.localPath, sessionDir);
 
-    // 2. Provision isolated preview database (SQLite temp DB + migrations)
-    const dbProvision = this.dbIsolation.provisionForSession({
+    // 2. Provision isolated preview database(s) — SQLite temp DB or disposable Docker containers
+    const dbProvision = await this.dbIsolation.provisionForSessionAsync({
+      sessionId,
       project,
       analysis,
       sessionDir,
@@ -188,18 +239,25 @@ export class PreviewEngine {
     const frontendServiceEnv = sandboxHandle.buildFrontendServiceEnv();
     const externalServices = sandboxHandle.annotateStatuses(readiness.externalServices);
 
-    const backendCmd = analysis.detectedCommands.find((c) => c.stageType === 'start_backend');
-    const frontendCmd = analysis.detectedCommands.find((c) => c.stageType === 'start_frontend');
-    const staticCmd = analysis.detectedCommands.find((c) => c.stageType === 'start_static');
-    if (!backendCmd && !frontendCmd && !staticCmd) {
+    // Multi-service topology discovery: collect ALL runnable backends, frontends, static sites, and workers!
+    const backendCmds = analysis.detectedCommands.filter((c) => c.stageType === 'start_backend' && c.runtimeAvailable !== false);
+    const frontendCmds = analysis.detectedCommands.filter((c) => c.stageType === 'start_frontend' && c.runtimeAvailable !== false);
+    const staticCmds = analysis.detectedCommands.filter((c) => c.stageType === 'start_static');
+    const workerCmds = analysis.detectedCommands.filter((c) => c.stageType === 'start_worker' && c.runtimeAvailable !== false);
+
+    if (backendCmds.length === 0 && frontendCmds.length === 0 && staticCmds.length === 0 && workerCmds.length === 0) {
       await sandboxHandle.stop();
+      dbProvision.cleanup();
       this.builder.removeIsolatedWorkspace(sessionDir);
-      throw new Error('No runnable start/dev/static entrypoint detected.');
+      throw new Error('No runnable start/dev/static/worker entrypoint detected.');
     }
 
     const avoidPorts = new Set<number>([sandboxHandle.port]);
     const runtimeErrors: ActivePreview['runtimeErrors'] = [];
-    let staticServer: http.Server | undefined;
+    const managedServices: ActiveManagedService[] = [];
+    const serviceRoutes: Array<{ prefix: string; port: number; serviceName: string }> = [];
+    const siblingServiceEnv: Record<string, string> = {};
+    const networkMode = project.config?.networkMode ?? 'local';
 
     const remapCwd = (origCwd: string): string => {
       const rel = path.relative(project.localPath, origCwd);
@@ -207,79 +265,161 @@ export class PreviewEngine {
       return fs.existsSync(target) ? target : workspaceDir;
     };
 
-    // 4. Start real backend process inside isolated workspace with STRICT env allowlist (NEVER inherits process.env!)
-    let backendPort: number | null = null;
-    let backendHandle: ManagedProcessHandle | undefined;
-    if (backendCmd) {
-      backendPort = await findFreePort(4500, avoidPorts);
-      avoidPorts.add(backendPort);
-      backendHandle = this.processManager.startManagedProcess({
-        id: `preview-backend-${projectId}`,
-        command: backendCmd.command,
-        args: backendCmd.args,
-        cwd: remapCwd(backendCmd.cwd),
+    const slugifyService = (raw: string): string =>
+      raw
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-|-$/g, '') || 'service';
+
+    // 4. Start ALL backend services inside isolated workspace with STRICT env allowlist
+    let primaryBackendPort: number | null = null;
+    let primaryBackendHandle: ManagedProcessHandle | undefined;
+
+    for (let idx = 0; idx < backendCmds.length; idx++) {
+      const cmd = backendCmds[idx];
+      const port = await findFreePort(4500 + idx * 10, avoidPorts);
+      avoidPorts.add(port);
+      const svcSlug = slugifyService(cmd.componentId || cmd.label || `backend-${idx + 1}`);
+      const svcUrl = `http://127.0.0.1:${port}`;
+      siblingServiceEnv[`VIBECI_SERVICE_${svcSlug.replace(/[^a-z0-9]/gi, '_').toUpperCase()}_URL`] = svcUrl;
+
+      const comp = analysis.profile?.components.find((c) => c.id === cmd.componentId);
+      const routePrefix =
+        backendCmds.length > 1 && comp && comp.relativePath !== '.'
+          ? `/${slugifyService(comp.name)}`
+          : idx === 0
+          ? '/api'
+          : `/${svcSlug}`;
+
+      const entry: ActiveManagedService = {
+        id: `preview-backend-${projectId}-${idx}`,
+        componentId: cmd.componentId || `backend-${idx}`,
+        name: comp?.name || cmd.label,
+        kind: 'backend_api',
+        command: `${cmd.command} ${cmd.args.join(' ')}`,
+        port,
+        url: svcUrl,
+        routePrefix,
+        exitedCode: null,
+      };
+
+      const handle = this.processManager.startManagedProcess({
+        id: entry.id,
+        command: cmd.command,
+        args: cmd.args,
+        cwd: remapCwd(cmd.cwd),
         strictPreviewEnv: true,
+        executionMode: project.executionMode,
+        networkMode,
+        portBindings: [{ hostPort: port, containerPort: port }],
         env: {
-          PORT: String(backendPort),
+          PORT: String(port),
           HOST: '127.0.0.1',
           ...backendServiceEnv,
           ...dbProvision.env,
+          ...siblingServiceEnv,
+        },
+        onExit: (code) => {
+          entry.exitedCode = code;
         },
         onLog: (line, isErr) => {
           if (isErr || /\b(error|exception|econnrefused|sqlite_error)\b/i.test(line)) {
             runtimeErrors.push({
               timestamp: new Date().toISOString(),
               source: /sqlite|database|db|postgres|mysql|mongo|redis/i.test(line) ? 'database' : 'backend',
-              message: line,
+              message: `[${entry.name}] ${line}`,
             });
             if (runtimeErrors.length > 80) runtimeErrors.shift();
           }
         },
       });
+      entry.handle = handle;
+      managedServices.push(entry);
+
+      if (idx === 0) {
+        primaryBackendPort = port;
+        primaryBackendHandle = handle;
+      }
+      if (backendCmds.length > 1) {
+        serviceRoutes.push({ prefix: routePrefix, port, serviceName: entry.name });
+      }
     }
 
-    // 5. Start real frontend process inside isolated workspace with STRICT env allowlist (no sandbox tokens!)
-    let frontendPort: number | null = null;
-    let frontendHandle: ManagedProcessHandle | undefined;
-    if (frontendCmd) {
-      frontendPort = await findFreePort(4600, avoidPorts);
-      avoidPorts.add(frontendPort);
+    // 5. Start ALL frontend services inside isolated workspace with STRICT env allowlist (no sandbox tokens!)
+    let primaryFrontendPort: number | null = null;
+    let primaryFrontendHandle: ManagedProcessHandle | undefined;
+
+    for (let idx = 0; idx < frontendCmds.length; idx++) {
+      const cmd = frontendCmds[idx];
+      const port = await findFreePort(4600 + idx * 10, avoidPorts);
+      avoidPorts.add(port);
       const args =
-        frontendCmd.command.includes('npm') && frontendCmd.args.includes('dev')
-          ? [...frontendCmd.args, '--', '--port', String(frontendPort), '--host', '127.0.0.1']
-          : frontendCmd.args;
-      frontendHandle = this.processManager.startManagedProcess({
-        id: `preview-frontend-${projectId}`,
-        command: frontendCmd.command,
+        cmd.command.includes('npm') && cmd.args.includes('dev')
+          ? [...cmd.args, '--', '--port', String(port), '--host', '127.0.0.1']
+          : cmd.args;
+      const comp = analysis.profile?.components.find((c) => c.id === cmd.componentId);
+
+      const entry: ActiveManagedService = {
+        id: `preview-frontend-${projectId}-${idx}`,
+        componentId: cmd.componentId || `frontend-${idx}`,
+        name: comp?.name || cmd.label,
+        kind: 'frontend',
+        command: `${cmd.command} ${args.join(' ')}`,
+        port,
+        url: `http://127.0.0.1:${port}`,
+        routePrefix: idx === 0 ? '/' : `/${slugifyService(comp?.name || `frontend-${idx}`)}`,
+        exitedCode: null,
+      };
+
+      const handle = this.processManager.startManagedProcess({
+        id: entry.id,
+        command: cmd.command,
         args,
-        cwd: remapCwd(frontendCmd.cwd),
+        cwd: remapCwd(cmd.cwd),
         strictPreviewEnv: true,
+        executionMode: project.executionMode,
+        networkMode,
+        portBindings: [{ hostPort: port, containerPort: port }],
         env: {
-          PORT: String(frontendPort),
+          PORT: String(port),
           HOST: '127.0.0.1',
           ...frontendServiceEnv,
-          VITE_API_URL: backendPort ? `http://127.0.0.1:${backendPort}` : '',
+          VITE_API_URL: primaryBackendPort ? `http://127.0.0.1:${primaryBackendPort}` : '',
           VITE_API_BASE_URL: '/api',
-          NEXT_PUBLIC_API_URL: backendPort ? `http://127.0.0.1:${backendPort}` : '',
-          API_URL: backendPort ? `http://127.0.0.1:${backendPort}` : '',
+          NEXT_PUBLIC_API_URL: primaryBackendPort ? `http://127.0.0.1:${primaryBackendPort}` : '',
+          API_URL: primaryBackendPort ? `http://127.0.0.1:${primaryBackendPort}` : '',
+        },
+        onExit: (code) => {
+          entry.exitedCode = code;
         },
         onLog: (line, isErr) => {
           if (isErr || /\b(error|failed|uncaught)\b/i.test(line)) {
             runtimeErrors.push({
               timestamp: new Date().toISOString(),
               source: 'frontend',
-              message: line,
+              message: `[${entry.name}] ${line}`,
             });
             if (runtimeErrors.length > 80) runtimeErrors.shift();
           }
         },
       });
+      entry.handle = handle;
+      managedServices.push(entry);
+
+      if (idx === 0) {
+        primaryFrontendPort = port;
+        primaryFrontendHandle = handle;
+      } else if (entry.routePrefix) {
+        serviceRoutes.push({ prefix: entry.routePrefix, port, serviceName: entry.name });
+      }
     }
 
-    // 5b. Built-in loopback static file server for static HTML/CSS/JS projects
-    if (!frontendHandle && staticCmd) {
-      frontendPort = await findFreePort(4600, avoidPorts);
-      avoidPorts.add(frontendPort);
+    // 5b. Built-in loopback static file server(s) for static HTML/CSS/JS components
+    let staticServer: http.Server | undefined;
+    if (!primaryFrontendHandle && staticCmds.length > 0) {
+      const staticCmd = staticCmds[0];
+      primaryFrontendPort = await findFreePort(4600, avoidPorts);
+      avoidPorts.add(primaryFrontendPort);
       const staticRoot = remapCwd(staticCmd.cwd);
       const mimeMap: Record<string, string> = {
         '.html': 'text/html; charset=utf-8',
@@ -310,9 +450,74 @@ export class PreviewEngine {
       });
       await new Promise<void>((resolve, reject) => {
         staticServer!.once('error', reject);
-        staticServer!.listen(frontendPort!, '127.0.0.1', () => resolve());
+        staticServer!.listen(primaryFrontendPort!, '127.0.0.1', () => resolve());
+      });
+      managedServices.push({
+        id: `preview-static-${projectId}`,
+        componentId: staticCmd.componentId || 'static-root',
+        name: 'Static Site Server',
+        kind: 'static',
+        command: 'vibeci-static-server',
+        port: primaryFrontendPort,
+        url: `http://127.0.0.1:${primaryFrontendPort}`,
+        routePrefix: '/',
+        staticServer,
+        exitedCode: null,
       });
     }
+
+    // 5c. Start ALL background workers / scheduled jobs inside the isolated workspace!
+    for (let idx = 0; idx < workerCmds.length; idx++) {
+      const cmd = workerCmds[idx];
+      const comp = analysis.profile?.components.find((c) => c.id === cmd.componentId);
+      const kind = comp?.kind === 'scheduled_job' ? 'scheduled_job' : 'worker';
+      const entry: ActiveManagedService = {
+        id: `preview-worker-${projectId}-${idx}`,
+        componentId: cmd.componentId || `worker-${idx}`,
+        name: comp?.name || cmd.label,
+        kind,
+        command: `${cmd.command} ${cmd.args.join(' ')}`,
+        port: null,
+        url: null,
+        routePrefix: null,
+        exitedCode: null,
+      };
+      const handle = this.processManager.startManagedProcess({
+        id: entry.id,
+        command: cmd.command,
+        args: cmd.args,
+        cwd: remapCwd(cmd.cwd),
+        strictPreviewEnv: true,
+        executionMode: project.executionMode,
+        networkMode,
+        env: {
+          VIBECI_WORKER_MODE: 'preview',
+          ...backendServiceEnv,
+          ...dbProvision.env,
+          ...siblingServiceEnv,
+        },
+        onExit: (code) => {
+          entry.exitedCode = code;
+        },
+        onLog: (line, isErr) => {
+          if (isErr || /\b(error|exception|unhandled|fatal)\b/i.test(line)) {
+            runtimeErrors.push({
+              timestamp: new Date().toISOString(),
+              source: 'backend',
+              message: `[worker:${entry.name}] ${line}`,
+            });
+            if (runtimeErrors.length > 80) runtimeErrors.shift();
+          }
+        },
+      });
+      entry.handle = handle;
+      managedServices.push(entry);
+    }
+
+    const backendPort = primaryBackendPort;
+    const frontendPort = primaryFrontendPort;
+    const backendHandle = primaryBackendHandle;
+    const frontendHandle = primaryFrontendHandle;
 
     // 6. Start dedicated local Preview Gateway on dynamic http://<session>.preview.localhost:<4200+>
     const extraBackendPrefixes = analysis.apiRoutes
@@ -322,24 +527,28 @@ export class PreviewEngine {
       })
       .filter((x): x is string => Boolean(x));
 
-    const gatewayHandle = await this.previewGateway.start({
-      sessionId,
-      frontendPort: frontendPort ?? backendPort,
-      backendPort,
-      extraBackendPrefixes,
-      preferredPort: 4200,
-      avoidPorts,
-    });
+    const hasHttpUpstream = (frontendPort ?? backendPort) !== null;
+    const gatewayHandle = hasHttpUpstream
+      ? await this.previewGateway.start({
+          sessionId,
+          frontendPort: frontendPort ?? backendPort,
+          backendPort,
+          extraBackendPrefixes,
+          serviceRoutes,
+          preferredPort: 4200,
+          avoidPorts,
+        })
+      : undefined;
 
-    const envKeysInjected = Object.keys({ ...backendServiceEnv, ...dbProvision.env }).sort();
+    const envKeysInjected = Object.keys({ ...backendServiceEnv, ...dbProvision.env, ...siblingServiceEnv }).sort();
     const manifest = {
       ...this.builder.buildManifest({
         sessionId,
         project,
         workspaceDir,
         storageDir,
-        gatewayPort: gatewayHandle.port,
-        gatewayUrl: gatewayHandle.previewUrl,
+        gatewayPort: gatewayHandle?.port ?? null,
+        gatewayUrl: gatewayHandle?.previewUrl ?? null,
         frontendPort: frontendPort ?? backendPort,
         backendPort,
         sandboxPort: sandboxHandle.port,
@@ -357,7 +566,7 @@ export class PreviewEngine {
         sandboxAvailable: this.processManager.sandboxAvailable,
       }),
       exclusionReport,
-      routingManifest: gatewayHandle.routingManifest,
+      routingManifest: gatewayHandle?.routingManifest ?? null,
     };
 
     const active: ActivePreview = {
@@ -374,6 +583,8 @@ export class PreviewEngine {
       staticServer,
       backendHandle,
       frontendHandle,
+      services: managedServices,
+      dbCleanup: dbProvision.cleanup,
       backendPort,
       frontendPort: frontendPort ?? backendPort,
       backendUrl: backendPort ? `http://127.0.0.1:${backendPort}` : undefined,
@@ -390,15 +601,20 @@ export class PreviewEngine {
     this.previews.set(projectId, active);
 
     // Wait up to 10 seconds for preview gateway & upstreams to actually respond (ignore 502 while child boots!)
-    for (let i = 0; i < 20; i++) {
-      const check = await probeUrl(gatewayHandle.previewUrl, 800);
-      const feReady = check.status !== null && check.status !== 502 && check.status !== 503;
-      if (feReady) {
-        if (!backendPort || frontendPort === null || backendPort === frontendPort) break;
-        const apiCheck = await probeUrl(`${gatewayHandle.previewUrl}/api/health`, 800);
-        if (apiCheck.status !== null && apiCheck.status !== 502 && apiCheck.status !== 503) break;
+    if (gatewayHandle) {
+      for (let i = 0; i < 20; i++) {
+        const check = await probeUrl(gatewayHandle.previewUrl, 800);
+        const feReady = check.status !== null && check.status !== 502 && check.status !== 503;
+        if (feReady) {
+          if (!backendPort || frontendPort === null || backendPort === frontendPort) break;
+          const apiCheck = await probeUrl(`${gatewayHandle.previewUrl}/api/health`, 800);
+          if (apiCheck.status !== null && apiCheck.status !== 502 && apiCheck.status !== 503) break;
+        }
+        await new Promise((r) => setTimeout(r, 450));
       }
-      await new Promise((r) => setTimeout(r, 450));
+    } else {
+      // Worker-only preview: short pause to observe initial startup output / immediate crashes
+      await new Promise((r) => setTimeout(r, 600));
     }
 
     active.lifecycleState = 'RUNNING';
@@ -409,19 +625,20 @@ export class PreviewEngine {
         frontend_url, backend_url, gateway_port, gateway_url, sandbox_port, workspace_dir, storage_dir,
         db_adapter, db_isolation_verified, cleanup_status, frontend_pid, backend_pid,
         frontend_creation_time, backend_creation_time, isolated_db_path, manifest_json, started_at)
-       VALUES (?, ?, 'running', 'RUNNING', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, 'running', 'RUNNING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
       [
         sessionId,
         projectId,
         project.executionMode,
         active.frontendUrl ?? null,
         active.backendUrl ?? null,
-        gatewayHandle.port,
-        gatewayHandle.previewUrl,
+        gatewayHandle?.port ?? null,
+        gatewayHandle?.previewUrl ?? null,
         sandboxHandle.port,
         workspaceDir,
         storageDir,
         dbProvision.adapter,
+        dbProvision.isolationVerified ? 1 : 0,
         frontendHandle?.pid ?? null,
         backendHandle?.pid ?? null,
         frontendHandle?.creationTime ?? null,
@@ -437,7 +654,7 @@ export class PreviewEngine {
       'preview.start_safe',
       projectId,
       'succeeded',
-      `Safe Preview started at ${gatewayHandle.previewUrl} (session=${sessionId.slice(0, 8)}, db=${dbProvision.adapter}, sandbox=127.0.0.1:${sandboxHandle.port})`
+      `Safe Preview started (${gatewayHandle?.previewUrl ?? 'worker-only'}, services=${managedServices.length}, session=${sessionId.slice(0, 8)}, db=${dbProvision.adapter}, dbVerified=${dbProvision.isolationVerified})`
     );
 
     return await this.inspectPreview(projectId);
@@ -572,10 +789,14 @@ export class PreviewEngine {
       ? active.sandboxHandle.annotateStatuses(active.externalServices)
       : active.externalServices;
 
-    const recentLogs = [
-      ...(active.backendHandle?.logs ?? []).map((l) => `[backend] ${l}`),
-      ...(active.frontendHandle?.logs ?? []).map((l) => `[frontend] ${l}`),
-    ].slice(-80);
+    const recentLogs = active.services.length > 0
+      ? active.services.flatMap((s) => (s.handle?.logs ?? []).map((l) => `[${s.name}] ${l}`)).slice(-80)
+      : [
+          ...(active.backendHandle?.logs ?? []).map((l) => `[backend] ${l}`),
+          ...(active.frontendHandle?.logs ?? []).map((l) => `[frontend] ${l}`),
+        ].slice(-80);
+
+    const servicesSummary = this.getActiveServicesSummary(projectId);
 
     return {
       projectId,
@@ -604,6 +825,7 @@ export class PreviewEngine {
       workspaceDir: active.workspaceDir,
       externalServices: updatedServices,
       manifest: active.manifest,
+      services: servicesSummary,
       cleanupStatus: 'active',
       checkedEndpoints,
       runtimeErrors: active.runtimeErrors.slice(-30),
@@ -707,6 +929,14 @@ export class PreviewEngine {
     active.lifecycleState = 'STOPPING';
     await this.repo.run("UPDATE preview_sessions SET lifecycle_state = 'STOPPING' WHERE id = ?", [active.sessionId]);
 
+    // Stop ALL multi-service handles & static servers cleanly
+    for (const svc of active.services ?? []) {
+      if (svc.handle) await svc.handle.stop();
+      if (svc.staticServer && svc.staticServer !== active.staticServer) {
+        await new Promise<void>((r) => svc.staticServer!.close(() => r()));
+      }
+    }
+
     if (active.backendHandle) await active.backendHandle.stop();
     else if (active.backendPidOverride && isPidAlive(active.backendPidOverride)) {
       await killProcessTree(active.backendPidOverride);
@@ -726,7 +956,9 @@ export class PreviewEngine {
     // Small pause on Windows to let child file handles release before deleting temp DB/workspace
     await new Promise((r) => setTimeout(r, 250));
 
+    const allServicesStopped = (active.services ?? []).every((s) => !(s.handle && s.handle.isRunning()));
     const processesStopped =
+      allServicesStopped &&
       !(active.backendHandle && active.backendHandle.isRunning()) &&
       !(active.frontendHandle && active.frontendHandle.isRunning()) &&
       !(active.backendPidOverride && isPidAlive(active.backendPidOverride)) &&
@@ -738,7 +970,7 @@ export class PreviewEngine {
 
     // Never delete files while a verified live preview process is still using them!
     if (processesStopped) {
-      databaseRemoved = this.dbIsolation.removeSqliteFiles(active.isolatedDbPath);
+      databaseRemoved = active.dbCleanup ? active.dbCleanup() : this.dbIsolation.removeSqliteFiles(active.isolatedDbPath);
       workspaceRemoved = this.builder.removeIsolatedWorkspace(active.sessionDir);
       storageRemoved = !fs.existsSync(active.storageDir);
     }
@@ -820,6 +1052,7 @@ export class PreviewEngine {
             workspaceDir: parsedManifest.workspaceDir,
             storageDir: parsedManifest.storageDir,
             gatewayHandle: gwHandle,
+            services: [],
             backendPidOverride: backendAlive ? backendPid : null,
             frontendPidOverride: frontendAlive ? frontendPid : null,
             backendPort: parsedManifest.backendPort,
@@ -847,8 +1080,11 @@ export class PreviewEngine {
         }
       }
 
-      // Dead or abandoned session — clean up temp DB & workspace ONLY when verified not alive!
+      // Dead or abandoned session — clean up temp DB, Docker containers & workspace ONLY when verified not alive!
       if (!backendAlive && !frontendAlive) {
+        if (this.dockerAdapter && this.processManager.sandboxAvailable) {
+          this.dockerAdapter.cleanupSessionContainers(sessionId);
+        }
         if (pv.isolated_db_path) this.dbIsolation.removeSqliteFiles(String(pv.isolated_db_path));
         if (pv.workspace_dir) {
           const sDir = path.dirname(String(pv.workspace_dir));

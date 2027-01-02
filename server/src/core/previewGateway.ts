@@ -66,6 +66,7 @@ export class PreviewGateway {
     frontendPort: number | null;
     backendPort: number | null;
     extraBackendPrefixes?: string[];
+    serviceRoutes?: Array<{ prefix: string; port: number; serviceName: string }>;
     preferredPort?: number;
     avoidPorts?: Set<number>;
   }): Promise<PreviewGatewayHandle> {
@@ -79,6 +80,9 @@ export class PreviewGateway {
     const backendPrefixes = Array.from(
       new Set([...DEFAULT_BACKEND_PREFIXES, ...(params.extraBackendPrefixes ?? [])])
     );
+    const sortedServiceRoutes = [...(params.serviceRoutes ?? [])].sort(
+      (a, b) => b.prefix.length - a.prefix.length
+    );
 
     const routingManifest: PreviewRoutingManifest = {
       gatewayHost,
@@ -87,6 +91,7 @@ export class PreviewGateway {
       backendPrefixes,
       frontendPort: curFrontend,
       backendPort: curBackend,
+      serviceRoutes: sortedServiceRoutes,
       hostOnlyCookiesEnforced: true,
     };
 
@@ -102,6 +107,12 @@ export class PreviewGateway {
 
     const resolveTargetPort = (reqUrl: string | undefined): number | null => {
       const p = (reqUrl ?? '/').split('?')[0];
+      for (const sr of sortedServiceRoutes) {
+        const cleanPref = sr.prefix.endsWith('/') ? sr.prefix.slice(0, -1) : sr.prefix;
+        if (cleanPref && (p === cleanPref || p.startsWith(`${cleanPref}/`))) {
+          return sr.port;
+        }
+      }
       if (curBackend && curFrontend && curBackend !== curFrontend) {
         for (const pref of backendPrefixes) {
           if (p === pref || (pref.endsWith('/') && p.startsWith(pref)) || p.startsWith(`${pref}/`)) {

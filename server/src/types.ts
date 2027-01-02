@@ -110,6 +110,7 @@ export interface ProjectConfiguration {
   executionMode: ExecutionMode;
   networkMode?: NetworkMode;
   trustedScriptsApproved: boolean;
+  disposableTestDbConfirmed?: boolean;
   deploymentPort: number | null;
   testDatabaseUrlRef: string | null;
   databaseRefs?: Record<string, string>;
@@ -392,7 +393,23 @@ export interface PreviewRoutingManifest {
   backendPrefixes: string[];
   frontendPort: number | null;
   backendPort: number | null;
+  serviceRoutes?: Array<{ prefix: string; port: number; serviceName: string }>;
   hostOnlyCookiesEnforced: boolean;
+}
+
+export interface ManagedPreviewServiceSummary {
+  id: string;
+  componentId: string;
+  name: string;
+  kind: 'frontend' | 'backend_api' | 'static' | 'worker' | 'scheduled_job';
+  command: string;
+  port: number | null;
+  url: string | null;
+  routePrefix: string | null;
+  pid: number | null;
+  status: 'running' | 'crashed' | 'stopped' | 'exited_ok';
+  healthy: boolean;
+  recentLogs: string[];
 }
 
 export interface PreviewServiceAdapterStatus {
@@ -442,7 +459,7 @@ export interface PreviewReadinessReport {
   executionMode: ExecutionMode;
   sandboxAvailable: boolean;
   databaseIsolation: {
-    status: 'isolated_ready' | 'not_configured' | 'no_database';
+    status: 'isolated_ready' | 'isolation_verified' | 'connection_configured' | 'not_configured' | 'no_database';
     databases: string[];
     adapter: string;
     sessions?: DatabaseSessionRecord[];
@@ -525,6 +542,7 @@ export interface PreviewHealth {
   workspaceDir?: string | null;
   externalServices?: PreviewServiceAdapterStatus[];
   manifest?: PreviewEnvironmentManifest | null;
+  services?: ManagedPreviewServiceSummary[];
   cleanupStatus?: 'active' | 'cleaned' | 'pending' | 'none';
   checkedEndpoints: Array<{ url: string; status: number | null; ok: boolean; latencyMs: number; error?: string }>;
   runtimeErrors: Array<{ timestamp: string; source: 'frontend' | 'backend' | 'api' | 'database'; message: string }>;
@@ -767,14 +785,34 @@ export interface ProjectHealthReadinessReport {
   beginnerRecommendations: string[];
 }
 
+export type DatabaseIsolationLifecycleStatus =
+  | 'detected'
+  | 'connection_configured'
+  | 'isolation_verified'
+  | 'isolated_ready'
+  | 'provisioned'
+  | 'read_write_tested'
+  | 'not_configured'
+  | 'blocked'
+  | 'unavailable'
+  | 'no_database';
+
 export interface DatabaseSessionRecord {
   id: string;
   engine: DatabaseEngineType;
   displayName: string;
   isolated: boolean;
-  status: 'isolated_ready' | 'provisioned' | 'not_configured' | 'blocked' | 'unavailable' | 'no_database';
+  isolationVerified: boolean;
+  provisioningStrategy:
+    | 'disposable_sqlite'
+    | 'docker_disposable_container'
+    | 'external_loopback_unverified'
+    | 'unconfigured'
+    | 'blocked';
+  status: DatabaseIsolationLifecycleStatus;
   envVarName: string;
   isolatedDbPath: string | null;
+  disposableContainerId?: string | null;
   hostLabel: string | null;
   migrationsApplied: string[];
   readWriteVerified: boolean;
@@ -877,7 +915,7 @@ export interface WorkflowExecutionResult {
   stepResults: Array<{
     stepId: string;
     label: string;
-    status: 'passed' | 'failed' | 'skipped' | 'not_applicable';
+    status: 'passed' | 'failed' | 'skipped' | 'unavailable' | 'not_applicable';
     detail: string;
     durationMs: number;
   }>;

@@ -59,6 +59,81 @@ const STATIC_CONFIG_RULES: Array<{
   },
 ];
 
+export interface DeclaredPackage {
+  name: string;
+  version: string | null;
+}
+
+export interface ExtractedPackageInventory {
+  packages: DeclaredPackage[];
+  manifestsFound: string[];
+  unparsedManifests: string[];
+}
+
+function compareSemverTuple(a: string, b: string): number | null {
+  const ma = a.replace(/^[^0-9]*/, '').match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+  const mb = b.replace(/^[^0-9]*/, '').match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+  if (!ma || !mb) return null;
+  const va = [Number(ma[1]), Number(ma[2] ?? 0), Number(ma[3] ?? 0)];
+  const vb = [Number(mb[1]), Number(mb[2] ?? 0), Number(mb[3] ?? 0)];
+  for (let i = 0; i < 3; i++) {
+    if (va[i] !== vb[i]) return va[i] - vb[i];
+  }
+  return 0;
+}
+
+function packageMatchesAdvisory(pkg: DeclaredPackage, adv: CachedAdvisory): boolean {
+  if (pkg.name.toLowerCase() !== adv.packageName.toLowerCase()) return false;
+  if (pkg.version && adv.fixedIn) {
+    const cmp = compareSemverTuple(pkg.version, adv.fixedIn);
+    if (cmp !== null && cmp >= 0) return false; // already on or above fixedIn version
+  }
+  return true;
+}
+
+function parsePyprojectToml(content: string): DeclaredPackage[] {
+  const out: DeclaredPackage[] = [];
+  const lines = content.split(/\r?\n/);
+  let section = '';
+  let inDepsArray = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/#.*$/, '').trim();
+    if (!line) continue;
+
+    const secMatch = line.match(/^\[([^\]]+)\]$/);
+    if (secMatch) {
+      section = secMatch[1].trim().toLowerCase();
+      inDepsArray = false;
+      continue;
+    }
+
+    // PEP 621 [project] dependencies = [ ... ] or [project.optional-dependencies]
+    if (section === 'project' || section === 'project.optional-dependencies') {
+      if (/^dependencies\s*=\s*\[/i.test(line) || (section === 'project.optional-dependencies' && /=\s*\[/.test(line))) {
+        inDepsArray = true;
+      }
+      if (inDepsArray) {
+        for (const m of line.matchAll(/["']([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?(?:\s*([~=!<>]=?\s*[0-9A-Za-z.*+-]+))?[^"']*["']/g)) {
+          out.push({ name: m[1].toLowerCase(), version: m[2]?.replace(/^[~=!<>=\s]+/, '') || null });
+        }
+        if (line.includes(']')) inDepsArray = false;
+      }
+      continue;
+    }
+
+    // Poetry [tool.poetry.dependencies] or [tool.poetry.group.*.dependencies]
+    if (section === 'tool.poetry.dependencies' || /^tool\.poetry\.(dev-dependencies|group\.[^.]+\.dependencies)$/.test(section)) {
+      const kv = line.match(/^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/);
+      if (kv && kv[1].toLowerCase() !== 'python') {
+        const verMatch = kv[2].match(/["']([^"']+)["']/);
+        out.push({ name: kv[1].toLowerCase(), version: verMatch ? verMatch[1] : null });
+      }
+    }
+  }
+  return out;
+}
+
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'target', '__pycache__', '.venv', 'coverage', '.vibeci']);
 
 export class LocalSecurityScanner {
@@ -149,44 +224,255 @@ export class LocalSecurityScanner {
     return findings;
   }
 
-  private extractDeclaredPackages(projectRoot: string, ecosystem: string): string[] {
-    const names = new Set<string>();
-    if (ecosystem === 'npm' || ecosystem === 'pnpm' || ecosystem === 'yarn' || ecosystem === 'bun') {
-      const pkgPath = path.join(projectRoot, 'package.json');
-      if (fs.existsSync(pkgPath)) {
+  public extractDeclaredPackages(
+    projectRoot: string,
+    ecosystem: string,
+    componentDirs?: string[]
+  ): ExtractedPackageInventory {
+    const pkgMap = new Map<string, DeclaredPackage>();
+    const manifestsFound = new Set<string>();
+    const unparsedManifests = new Set<string>();
+
+    const addPkg = (name: string, version: string | null = null) => {
+      const clean = name.trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      const existing = pkgMap.get(key);
+      if (!existing || (!existing.version && version)) {
+        pkgMap.set(key, { name: clean, version });
+      }
+    };
+
+    const searchDirs = Array.from(
+      new Set([
+        projectRoot,
+        ...(componentDirs ?? []).map((rel) => (rel === '.' ? projectRoot : path.join(projectRoot, rel))),
+      ])
+    ).filter((d) => fs.existsSync(d));
+
+    for (const dir of searchDirs) {
+      const relPrefix = path.relative(projectRoot, dir).replace(/\\/g, '/');
+      const labelFor = (file: string) => (relPrefix ? `${relPrefix}/${file}` : file);
+
+      if (ecosystem === 'npm' || ecosystem === 'pnpm' || ecosystem === 'yarn' || ecosystem === 'bun') {
+        const pkgPath = path.join(dir, 'package.json');
+        if (fs.existsSync(pkgPath)) {
+          manifestsFound.add(labelFor('package.json'));
+          try {
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+            const allDeps: Record<string, unknown> = {
+              ...(pkg.dependencies ?? {}),
+              ...(pkg.devDependencies ?? {}),
+              ...(pkg.optionalDependencies ?? {}),
+            };
+            for (const [k, v] of Object.entries(allDeps)) {
+              addPkg(k, typeof v === 'string' ? v : null);
+            }
+          } catch {
+            unparsedManifests.add(labelFor('package.json'));
+          }
+        }
+        const lockPath = path.join(dir, 'package-lock.json');
+        if (fs.existsSync(lockPath)) {
+          manifestsFound.add(labelFor('package-lock.json'));
+          try {
+            const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+            for (const [k, v] of Object.entries<any>(lock.packages ?? {})) {
+              const nmIdx = k.lastIndexOf('node_modules/');
+              if (nmIdx >= 0) {
+                const name = k.slice(nmIdx + 'node_modules/'.length);
+                addPkg(name, typeof v?.version === 'string' ? v.version : null);
+              }
+            }
+          } catch {
+            unparsedManifests.add(labelFor('package-lock.json'));
+          }
+        }
+        const pnpmLock = path.join(dir, 'pnpm-lock.yaml');
+        if (fs.existsSync(pnpmLock)) {
+          manifestsFound.add(labelFor('pnpm-lock.yaml'));
+          try {
+            const content = fs.readFileSync(pnpmLock, 'utf8');
+            for (const m of content.matchAll(/^\s{2,4}['"]?(@?[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?)@([0-9][^:'"\s(]*)/gim)) {
+              addPkg(m[1], m[2]);
+            }
+          } catch {
+            unparsedManifests.add(labelFor('pnpm-lock.yaml'));
+          }
+        }
+        const yarnLock = path.join(dir, 'yarn.lock');
+        if (fs.existsSync(yarnLock)) {
+          manifestsFound.add(labelFor('yarn.lock'));
+          try {
+            const content = fs.readFileSync(yarnLock, 'utf8');
+            for (const m of content.matchAll(/^"?(@?[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?)@[^"\n:]+"?:\s*\n\s+version\s+"?([^"\n]+)"?/gim)) {
+              addPkg(m[1], m[2]);
+            }
+          } catch {
+            unparsedManifests.add(labelFor('yarn.lock'));
+          }
+        }
+        if (fs.existsSync(path.join(dir, 'bun.lockb'))) {
+          manifestsFound.add(labelFor('bun.lockb'));
+          if (pkgMap.size === 0) unparsedManifests.add(labelFor('bun.lockb'));
+        }
+      } else if (ecosystem === 'python') {
+        for (const reqFile of ['requirements.txt', 'requirements-dev.txt']) {
+          const reqPath = path.join(dir, reqFile);
+          if (fs.existsSync(reqPath)) {
+            manifestsFound.add(labelFor(reqFile));
+            for (const line of fs.readFileSync(reqPath, 'utf8').split(/\r?\n/)) {
+              const trimmed = line.trim();
+              if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('-')) continue;
+              const m = trimmed.match(/^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?(?:\s*(?:==|>=|<=|~=|!=|>|<)\s*([0-9A-Za-z.*+-]+))?/);
+              if (m) addPkg(m[1].toLowerCase(), m[2] ?? null);
+            }
+          }
+        }
+        const pyprojPath = path.join(dir, 'pyproject.toml');
+        if (fs.existsSync(pyprojPath)) {
+          manifestsFound.add(labelFor('pyproject.toml'));
+          try {
+            const parsed = parsePyprojectToml(fs.readFileSync(pyprojPath, 'utf8'));
+            for (const p of parsed) addPkg(p.name, p.version);
+            if (parsed.length === 0 && /dependencies/i.test(fs.readFileSync(pyprojPath, 'utf8'))) {
+              unparsedManifests.add(labelFor('pyproject.toml'));
+            }
+          } catch {
+            unparsedManifests.add(labelFor('pyproject.toml'));
+          }
+        }
+        const pipfile = path.join(dir, 'Pipfile');
+        if (fs.existsSync(pipfile)) {
+          manifestsFound.add(labelFor('Pipfile'));
+          const content = fs.readFileSync(pipfile, 'utf8');
+          let inPkgSec = false;
+          for (const line of content.split(/\r?\n/)) {
+            const t = line.trim();
+            if (/^\[(?:dev-)?packages\]$/i.test(t)) { inPkgSec = true; continue; }
+            if (t.startsWith('[')) { inPkgSec = false; continue; }
+            if (inPkgSec) {
+              const m = t.match(/^([A-Za-z0-9_.-]+)\s*=\s*["']([^"']+)["']/);
+              if (m) addPkg(m[1].toLowerCase(), m[2]);
+            }
+          }
+        }
+      } else if (ecosystem === 'go') {
+        const modPath = path.join(dir, 'go.mod');
+        if (fs.existsSync(modPath)) {
+          manifestsFound.add(labelFor('go.mod'));
+          for (const line of fs.readFileSync(modPath, 'utf8').split(/\r?\n/)) {
+            const cleaned = line.replace(/\/\/.*$/, '').trim().replace(/^require\s+/, '');
+            const m = cleaned.match(/^([a-z0-9.-]+\/[^\s]+)\s+(v[0-9][^\s]*)/i);
+            if (m) addPkg(m[1], m[2]);
+          }
+        }
+      } else if (ecosystem === 'rust') {
+        const cargoPath = path.join(dir, 'Cargo.toml');
+        if (fs.existsSync(cargoPath)) {
+          manifestsFound.add(labelFor('Cargo.toml'));
+          let inDepSec = false;
+          for (const line of fs.readFileSync(cargoPath, 'utf8').split(/\r?\n/)) {
+            const t = line.replace(/#.*$/, '').trim();
+            const sec = t.match(/^\[([^\]]+)\]$/);
+            if (sec) {
+              inDepSec = /(?:^|\.)(?:dev-|build-)?dependencies$/i.test(sec[1].trim());
+              continue;
+            }
+            if (inDepSec) {
+              const m = t.match(/^([a-z0-9_-]+)\s*=\s*(?:"([^"]+)"|\{[^}]*version\s*=\s*"([^"]+)")/i);
+              if (m) addPkg(m[1], m[2] || m[3] || null);
+            }
+          }
+        }
+      } else if (ecosystem === 'java') {
+        const pomPath = path.join(dir, 'pom.xml');
+        if (fs.existsSync(pomPath)) {
+          manifestsFound.add(labelFor('pom.xml'));
+          const xml = fs.readFileSync(pomPath, 'utf8');
+          for (const depBlock of xml.matchAll(/<dependency>([\s\S]*?)<\/dependency>/gi)) {
+            const g = depBlock[1].match(/<groupId>\s*([^<]+?)\s*<\/groupId>/i)?.[1];
+            const a = depBlock[1].match(/<artifactId>\s*([^<]+?)\s*<\/artifactId>/i)?.[1];
+            const v = depBlock[1].match(/<version>\s*([^<]+?)\s*<\/version>/i)?.[1] ?? null;
+            if (a) addPkg(g ? `${g}:${a}` : a, v);
+          }
+          if (pkgMap.size === 0 && /<dependencies>/i.test(xml)) unparsedManifests.add(labelFor('pom.xml'));
+        }
+        for (const gf of ['build.gradle', 'build.gradle.kts']) {
+          const gp = path.join(dir, gf);
+          if (fs.existsSync(gp)) {
+            manifestsFound.add(labelFor(gf));
+            const txt = fs.readFileSync(gp, 'utf8');
+            for (const m of txt.matchAll(/(?:implementation|api|runtimeOnly|testImplementation|compileOnly)\s*\(?\s*["']([^:"']+):([^:"']+)(?::([^"']+))?["']/g)) {
+              addPkg(`${m[1]}:${m[2]}`, m[3] ?? null);
+            }
+          }
+        }
+      } else if (ecosystem === 'dotnet') {
         try {
-          const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-          for (const k of Object.keys({ ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) })) names.add(k);
+          const csprojs = fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.csproj'));
+          for (const f of csprojs) {
+            manifestsFound.add(labelFor(f));
+            const xml = fs.readFileSync(path.join(dir, f), 'utf8');
+            for (const m of xml.matchAll(/<PackageReference\s+[^>]*Include="([^"]+)"(?:[^>]*Version="([^"]+)")?/gi)) {
+              addPkg(m[1], m[2] ?? null);
+            }
+          }
         } catch {
           // ignore
         }
-      }
-    } else if (ecosystem === 'python') {
-      const reqPath = path.join(projectRoot, 'requirements.txt');
-      if (fs.existsSync(reqPath)) {
-        for (const line of fs.readFileSync(reqPath, 'utf8').split(/\r?\n/)) {
-          const m = line.trim().match(/^([A-Za-z0-9_.-]+)/);
-          if (m && !line.trim().startsWith('#')) names.add(m[1].toLowerCase());
+      } else if (ecosystem === 'php') {
+        const compPath = path.join(dir, 'composer.json');
+        if (fs.existsSync(compPath)) {
+          manifestsFound.add(labelFor('composer.json'));
+          try {
+            const cj = JSON.parse(fs.readFileSync(compPath, 'utf8'));
+            for (const [k, v] of Object.entries<unknown>({ ...(cj.require ?? {}), ...(cj['require-dev'] ?? {}) })) {
+              if (k === 'php' || k.startsWith('ext-')) continue;
+              addPkg(k, typeof v === 'string' ? v : null);
+            }
+          } catch {
+            unparsedManifests.add(labelFor('composer.json'));
+          }
         }
-      }
-    } else if (ecosystem === 'go') {
-      const modPath = path.join(projectRoot, 'go.mod');
-      if (fs.existsSync(modPath)) {
-        for (const line of fs.readFileSync(modPath, 'utf8').split(/\r?\n/)) {
-          const m = line.trim().match(/^([a-z0-9.-]+\/[^\s]+)\s+v/i);
-          if (m) names.add(m[1]);
+      } else if (ecosystem === 'ruby') {
+        const gemfile = path.join(dir, 'Gemfile');
+        if (fs.existsSync(gemfile)) {
+          manifestsFound.add(labelFor('Gemfile'));
+          for (const m of fs.readFileSync(gemfile, 'utf8').matchAll(/^\s*gem\s+['"]([^'"]+)['"](?:\s*,\s*['"]([^'"]+)['"])?/gm)) {
+            addPkg(m[1], m[2] ?? null);
+          }
         }
-      }
-    } else if (ecosystem === 'rust') {
-      const cargoPath = path.join(projectRoot, 'Cargo.toml');
-      if (fs.existsSync(cargoPath)) {
-        for (const line of fs.readFileSync(cargoPath, 'utf8').split(/\r?\n/)) {
-          const m = line.trim().match(/^([a-z0-9_-]+)\s*=\s*["'{]/i);
-          if (m && !['name', 'version', 'edition', 'description'].includes(m[1])) names.add(m[1]);
+      } else if (ecosystem === 'elixir') {
+        const mixPath = path.join(dir, 'mix.exs');
+        if (fs.existsSync(mixPath)) {
+          manifestsFound.add(labelFor('mix.exs'));
+          for (const m of fs.readFileSync(mixPath, 'utf8').matchAll(/\{:([a-z0-9_]+)\s*,\s*"([^"]+)"/g)) {
+            addPkg(m[1], m[2]);
+          }
+        }
+      } else if (ecosystem === 'flutter') {
+        const pubPath = path.join(dir, 'pubspec.yaml');
+        if (fs.existsSync(pubPath)) {
+          manifestsFound.add(labelFor('pubspec.yaml'));
+          let inDeps = false;
+          for (const line of fs.readFileSync(pubPath, 'utf8').split(/\r?\n/)) {
+            if (/^(?:dev_)?dependencies:\s*$/.test(line.trim())) { inDeps = true; continue; }
+            if (/^[a-z_]+:/i.test(line)) { inDeps = false; continue; }
+            if (inDeps) {
+              const m = line.match(/^\s{2}([a-z0-9_]+):\s*(.*)$/i);
+              if (m && m[1] !== 'flutter' && m[1] !== 'sdk') addPkg(m[1], m[2].trim() || null);
+            }
+          }
         }
       }
     }
-    return Array.from(names);
+
+    return {
+      packages: Array.from(pkgMap.values()),
+      manifestsFound: Array.from(manifestsFound),
+      unparsedManifests: Array.from(unparsedManifests),
+    };
   }
 
   public async scanProject(params: {
@@ -261,15 +547,40 @@ export class LocalSecurityScanner {
         else if (comp.adapterId === 'java-maven' || comp.adapterId === 'java-gradle') ecosystems.add('java');
         else if (comp.adapterId === 'dotnet') ecosystems.add('dotnet');
         else if (comp.adapterId === 'php-composer') ecosystems.add('php');
+        else if (comp.adapterId === 'ruby') ecosystems.add('ruby');
+        else if (comp.adapterId === 'elixir') ecosystems.add('elixir');
+        else if (comp.adapterId === 'flutter') ecosystems.add('flutter');
       }
     }
 
+    const componentDirs = (profile?.components ?? []).map((c) => c.relativePath);
     let knownVulnTotal: number | null = 0;
 
     for (const eco of ecosystems) {
-      const declaredPkgs = this.extractDeclaredPackages(projectRoot, eco);
+      const inventory = this.extractDeclaredPackages(projectRoot, eco, componentDirs);
+      const declaredPkgs = inventory.packages;
 
-      // Zero declared third-party packages -> dependency scan is genuinely NOT_APPLICABLE (not a gap!)
+      // ANTI-FALSE-GREEN: if a manifest exists that could not be parsed cleanly, NEVER report not_applicable!
+      if (declaredPkgs.length === 0 && inventory.unparsedManifests.length > 0) {
+        knownVulnTotal = null;
+        const msg = `Could not parse ${eco} manifest(s) (${inventory.unparsedManifests.join(', ')}); dependency coverage is incomplete.`;
+        gaps.push(msg);
+        scanners.push({
+          scannerId: `deps-${eco}`,
+          ecosystem: eco,
+          status: 'incomplete',
+          offlineCompatible: true,
+          cacheFreshness: 'empty',
+          vulnerabilityCount: null,
+          criticalCount: 0,
+          highCount: 0,
+          findings: [],
+          summary: msg,
+        });
+        continue;
+      }
+
+      // Zero declared third-party packages in cleanly parsed manifests -> genuinely NOT_APPLICABLE!
       if (declaredPkgs.length === 0 && !fs.existsSync(path.join(projectRoot, 'package-lock.json'))) {
         scanners.push({
           scannerId: `deps-${eco}`,
@@ -292,7 +603,7 @@ export class LocalSecurityScanner {
       if (networkMode === 'strict_offline') {
         if (cache.freshness === 'empty') {
           knownVulnTotal = null;
-          const msg = `Dependency vulnerability scan for ${eco} is unavailable in STRICT OFFLINE mode (local vulnerability cache is empty).`;
+          const msg = `Dependency vulnerability scan for ${eco} is unavailable in STRICT OFFLINE mode (local vulnerability cache is empty; ${declaredPkgs.length} package(s) unverified).`;
           gaps.push(msg);
           scanners.push({
             scannerId: `deps-${eco}`,
@@ -310,7 +621,7 @@ export class LocalSecurityScanner {
         }
 
         const matched = cache.advisories.filter((adv) =>
-          declaredPkgs.some((p) => p.toLowerCase() === adv.packageName.toLowerCase())
+          declaredPkgs.some((p) => packageMatchesAdvisory(p, adv))
         );
         const crit = matched.filter((a) => a.severity === 'Critical').length;
         const high = matched.filter((a) => a.severity === 'High').length;
@@ -408,7 +719,7 @@ export class LocalSecurityScanner {
         }
       } else if (cache.freshness === 'fresh') {
         const matched = cache.advisories.filter((adv) =>
-          declaredPkgs.some((p) => p.toLowerCase() === adv.packageName.toLowerCase())
+          declaredPkgs.some((p) => packageMatchesAdvisory(p, adv))
         );
         const crit = matched.filter((a) => a.severity === 'Critical').length;
         const high = matched.filter((a) => a.severity === 'High').length;

@@ -20,17 +20,23 @@ export class ProjectManager {
   private async loadConfig(projectId: string): Promise<ProjectConfiguration> {
     const row = await this.repo.get('SELECT * FROM project_configurations WHERE project_id = ?', [projectId]);
     if (row) {
-      let databaseRefs: Record<string, string> = {};
+      let rawRefs: Record<string, string> = {};
       try {
-        if (row.database_refs_json) databaseRefs = JSON.parse(String(row.database_refs_json));
+        if (row.database_refs_json) rawRefs = JSON.parse(String(row.database_refs_json));
       } catch {
-        databaseRefs = {};
+        rawRefs = {};
+      }
+      const disposableTestDbConfirmed = rawRefs.__disposable_confirmed === 'true';
+      const databaseRefs: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawRefs)) {
+        if (k !== '__disposable_confirmed') databaseRefs[k] = v;
       }
       return {
         projectId: String(row.project_id),
         executionMode: (row.execution_mode as ExecutionMode) || 'trusted_local',
         networkMode: (row.network_mode as NetworkMode) || 'local',
         trustedScriptsApproved: Boolean(row.trusted_scripts_approved),
+        disposableTestDbConfirmed,
         deploymentPort: row.deployment_port != null ? Number(row.deployment_port) : null,
         testDatabaseUrlRef: row.test_database_url_ref ? String(row.test_database_url_ref) : null,
         databaseRefs,
@@ -93,6 +99,7 @@ export class ProjectManager {
       executionMode: ExecutionMode;
       networkMode: NetworkMode;
       trustedScriptsApproved: boolean;
+      disposableTestDbConfirmed: boolean;
       deploymentPort: number | null;
       testDatabaseUrlRef: string | null;
       databaseRefs: Record<string, string>;
@@ -101,7 +108,11 @@ export class ProjectManager {
     const current = await this.loadConfig(projectId);
     const nextMode = patch.executionMode ?? current.executionMode;
     const nextNetMode: NetworkMode = patch.networkMode ?? current.networkMode ?? 'local';
-    const nextDbRefs = patch.databaseRefs !== undefined ? { ...(current.databaseRefs ?? {}), ...patch.databaseRefs } : current.databaseRefs ?? {};
+    const nextDisposable = patch.disposableTestDbConfirmed ?? current.disposableTestDbConfirmed ?? false;
+    const nextDbRefs: Record<string, string> =
+      patch.databaseRefs !== undefined ? { ...(current.databaseRefs ?? {}), ...patch.databaseRefs } : { ...(current.databaseRefs ?? {}) };
+    if (nextDisposable) nextDbRefs.__disposable_confirmed = 'true';
+    else delete nextDbRefs.__disposable_confirmed;
     this.permissions.validateExecutionMode(nextMode, this.processManager.sandboxAvailable);
 
     const now = new Date().toISOString();
