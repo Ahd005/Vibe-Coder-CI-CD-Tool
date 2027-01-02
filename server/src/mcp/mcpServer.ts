@@ -154,6 +154,16 @@ const TOOL_DEFINITIONS = [
     description: '[Read-Only] Run local security scan and report scanner coverage, cache freshness, and gaps honestly.',
     inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, networkMode: { type: 'string' } }, required: ['projectId'] },
   },
+  {
+    name: 'get_version_overview',
+    description: '[Read-Only] Inspect the two-state version control overview (OLD/STABLE vs CURRENT/DEVELOPMENT, recovery tags, comparison diff, and switch history).',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
+  },
+  {
+    name: 'create_recovery_checkpoint',
+    description: '[Action] Create an immutable Git recovery checkpoint tag and uncommitted-change backup before version changes (never switches branches automatically).',
+    inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, reason: { type: 'string' } }, required: ['projectId'] },
+  },
 ];
 
 function requireString(args: Record<string, unknown>, key: string): string {
@@ -299,6 +309,19 @@ export async function handleMcpToolCall(
         analysis: p.analysis!,
         networkMode: (typeof args.networkMode === 'string' ? args.networkMode : p.config?.networkMode ?? 'local') as never,
       });
+    }
+    case 'get_version_overview': {
+      const p = await engine.projects.getProject(requireString(args, 'projectId'));
+      if (!p) throw new Error('Project not found');
+      return await engine.versions.getVersionOverview({ projectId: p.id, projectName: p.name, repoPath: p.localPath });
+    }
+    case 'create_recovery_checkpoint': {
+      const p = await engine.projects.getProject(requireString(args, 'projectId'));
+      if (!p) throw new Error('Project not found');
+      return await engine.versions.createRecoveryCheckpoint(
+        { projectId: p.id, projectName: p.name, repoPath: p.localPath },
+        { reason: typeof args.reason === 'string' ? args.reason : 'MCP pre-change recovery checkpoint', actor: 'mcp', stashDirtyWork: false }
+      );
     }
     case 'request_deployment_review':
     case 'request_deployment_approval': {

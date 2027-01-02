@@ -966,3 +966,79 @@ export interface AuditLogEntry {
   outcome: 'allowed' | 'denied' | 'succeeded' | 'failed';
   details: string;
 }
+
+export interface VersionCommitInfo {
+  ref: string;
+  branch: string | null;
+  commit: string;
+  shortCommit: string;
+  subject: string;
+  authorDate: string;
+  verified: boolean;
+  verifiedAt?: string | null;
+  verificationSummary?: string | null;
+}
+
+export interface VersionVerificationResult {
+  targetRef: string;
+  commit: string;
+  passed: boolean;
+  buildStatus: 'passed' | 'failed' | 'not_configured';
+  testStatus: 'passed' | 'failed' | 'not_configured' | 'skipped';
+  durationMs: number;
+  summary: string;
+  logs: string;
+}
+
+export interface VersionSwitchRecord {
+  id: string;
+  projectId: string;
+  actor: 'user' | 'system' | 'mcp';
+  action: 'switch_to_stable' | 'switch_to_current' | 'switch_to_commit' | 'promote_to_stable' | 'checkpoint' | 'undo';
+  fromBranch: string | null;
+  fromCommit: string;
+  toBranch: string | null;
+  toCommit: string;
+  checkpointRef: string | null;
+  checkpointPatchPath: string | null;
+  verificationStatus: 'passed' | 'failed' | 'skipped';
+  verificationSummary: string;
+  outcome: 'succeeded' | 'failed' | 'blocked';
+  reason: string;
+  createdAt: string;
+}
+
+export interface VersionComparisonSummary {
+  baseRef: string;
+  headRef: string;
+  commitsAhead: number;
+  commitsBehind: number;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  changedFiles: Array<{ path: string; status: string }>;
+}
+
+export interface ProjectVersionOverview {
+  projectId: string;
+  projectName: string;
+  repoPath: string;
+  isGitRepo: boolean;
+  activeState: 'old_stable' | 'current_dev' | 'custom';
+  currentBranch: string | null;
+  currentCommit: string | null;
+  currentShortCommit: string | null;
+  currentSubject: string | null;
+  hasUncommittedChanges: boolean;
+  dirtyFiles: string[];
+  stableState: VersionCommitInfo | null;
+  currentDevState: VersionCommitInfo | null;
+  branches: Array<{ name: string; commit: string; isCurrent: boolean }>;
+  recoveryTags: Array<{ name: string; commit: string; subject: string; date: string }>;
+  recentCommits: Array<{ commit: string; shortCommit: string; subject: string; date: string }>;
+  comparison: VersionComparisonSummary | null;
+  canUndo: boolean;
+  previousActive: { branch: string | null; commit: string } | null;
+  switchHistory: VersionSwitchRecord[];
+  dataProtectionNote: string;
+}

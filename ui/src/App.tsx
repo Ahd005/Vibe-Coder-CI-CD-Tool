@@ -5,6 +5,7 @@ import {
   Bot,
   Database,
   FolderGit2,
+  GitBranch,
   Globe,
   History,
   Layers,
@@ -27,6 +28,7 @@ import { AiAssistantPage } from './pages/AiAssistantPage';
 import { DeploymentsPage } from './pages/DeploymentsPage';
 import { HistoryRollbackPage } from './pages/HistoryRollbackPage';
 import { SecurityCenterPage } from './pages/SecurityCenterPage';
+import { VersionManagerPage } from './pages/VersionManagerPage';
 
 export default function App() {
   const [tab, setTab] = useState('dashboard');
@@ -202,6 +204,7 @@ export default function App() {
     { id: 'ai', label: 'AI & MCP', icon: Bot },
     { id: 'deployments', label: 'Deploy review', icon: Rocket },
     { id: 'history', label: 'Releases', icon: History },
+    { id: 'versions', label: 'Version control', icon: GitBranch },
     { id: 'security', label: 'Security', icon: Shield },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
@@ -420,6 +423,17 @@ export default function App() {
               if (activeProjectId) await refreshProjectData(activeProjectId);
             }}
             onNotify={notify}
+          />
+        )}
+
+        {tab === 'versions' && (
+          <VersionManagerPage
+            activeProject={activeProject}
+            onNotify={notify}
+            onRefresh={async () => {
+              await refreshGlobal();
+              if (activeProjectId) await refreshProjectData(activeProjectId);
+            }}
           />
         )}
 

@@ -520,6 +520,44 @@ const MIGRATIONS: Array<{ version: number; description: string; up: () => void }
       addColumnIfMissing('pipeline_runs', 'gaps_json', "TEXT NOT NULL DEFAULT '[]'");
     },
   },
+  {
+    version: 7,
+    description: 'Two-State Version Control Manager: protected stable vs current dev states, recovery checkpoints, and switch audit history',
+    up: () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS version_states (
+          project_id TEXT PRIMARY KEY,
+          stable_branch TEXT NOT NULL DEFAULT 'stable',
+          current_branch TEXT NOT NULL DEFAULT 'main',
+          stable_commit TEXT,
+          stable_verified INTEGER NOT NULL DEFAULT 0,
+          stable_verified_at TEXT,
+          stable_verification_summary TEXT,
+          last_active_branch TEXT,
+          last_active_commit TEXT,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS version_switches (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          actor TEXT NOT NULL,
+          action TEXT NOT NULL,
+          from_branch TEXT,
+          from_commit TEXT NOT NULL,
+          to_branch TEXT,
+          to_commit TEXT NOT NULL,
+          checkpoint_ref TEXT,
+          checkpoint_patch_path TEXT,
+          verification_status TEXT NOT NULL,
+          verification_summary TEXT NOT NULL,
+          outcome TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      `);
+    },
+  },
 ];
 
 function runMigrations(): { integrity: string; migratedVersions: number[]; backupPath: string | null } {

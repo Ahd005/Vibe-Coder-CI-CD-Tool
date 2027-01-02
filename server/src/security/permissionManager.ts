@@ -10,7 +10,9 @@ export type SensitiveAction =
   | 'rollback_artifact'
   | 'rollback_database'
   | 'remote_deploy'
-  | 'share_context_cloud_ai';
+  | 'share_context_cloud_ai'
+  | 'version_switch'
+  | 'version_promote_stable';
 
 /**
  * Deny-by-default scoped permission gate.

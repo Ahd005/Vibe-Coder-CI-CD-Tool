@@ -22,6 +22,7 @@ import { DockerSandboxAdapter } from './dockerSandboxAdapter.js';
 import { ApplicationTestingEngine } from './applicationTestingEngine.js';
 import { WorkflowTestingEngine } from './workflowTestingEngine.js';
 import { QualityAgent } from './qualityAgent.js';
+import { VersionManager } from './versionManager.js';
 import type { AuditLogEntry } from '../types.js';
 
 /**
@@ -52,6 +53,7 @@ export class VibeCiEngine {
   public readonly appTester: ApplicationTestingEngine;
   public readonly workflows: WorkflowTestingEngine;
   public readonly qualityAgent: QualityAgent;
+  public readonly versions: VersionManager;
 
   public startupRecoverySummary: string[] = [];
   public dbIntegrity = 'unknown';
@@ -119,6 +121,7 @@ export class VibeCiEngine {
     this.browserAgent = new BrowserTestingAgent(this.repo, this.security, this.diagnostics);
     this.appTester = new ApplicationTestingEngine(this.processManager);
     this.workflows = new WorkflowTestingEngine(this.repo, this.browserAgent);
+    this.versions = new VersionManager(this.repo, this.security, this.permissions, this.processManager);
     this.qualityAgent = new QualityAgent(
       this.repo,
       this.projects,

@@ -257,6 +257,97 @@ export async function startLocalApiServer(options: {
           sendJson(res, 200, { packs: engine.workflows.listDomainPacks() }, mask);
           return;
         }
+        if (pathname === '/api/system/versions' && method === 'GET') {
+          const selfTarget = {
+            projectId: '__vibeci_self__',
+            projectName: 'VibeCI Platform (Self)',
+            repoPath: process.cwd(),
+          };
+          sendJson(res, 200, { overview: await engine.versions.getVersionOverview(selfTarget) }, mask);
+          return;
+        }
+        if (pathname === '/api/system/versions/checkpoint' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const selfTarget = {
+            projectId: '__vibeci_self__',
+            projectName: 'VibeCI Platform (Self)',
+            repoPath: process.cwd(),
+          };
+          const checkpoint = await engine.versions.createRecoveryCheckpoint(selfTarget, {
+            reason: body.reason ? String(body.reason) : 'Manual VibeCI self checkpoint',
+            actor: 'user',
+            stashDirtyWork: false,
+          });
+          sendJson(res, 200, { checkpoint }, mask);
+          return;
+        }
+        if (pathname === '/api/system/versions/verify' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const verification = await engine.versions.verifyCommitInWorktree(
+            process.cwd(),
+            String(body.targetRef ?? 'stable'),
+            { runTests: Boolean(body.runTests) }
+          );
+          sendJson(res, 200, { verification }, mask);
+          return;
+        }
+        if (pathname === '/api/system/versions/switch' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const selfTarget = {
+            projectId: '__vibeci_self__',
+            projectName: 'VibeCI Platform (Self)',
+            repoPath: process.cwd(),
+          };
+          const result = await engine.concurrency.withProjectLock('__vibeci_self__', 'deployment', () =>
+            engine.versions.switchVersion(selfTarget, {
+              destination: (String(body.destination ?? 'stable') as 'stable' | 'current' | 'commit'),
+              commitHash: body.commitHash ? String(body.commitHash) : undefined,
+              approvedByUser: Boolean(body.approvedByUser),
+              reason: body.reason ? String(body.reason) : undefined,
+              verifyBeforeSwitch: body.verifyBeforeSwitch !== false,
+              runTests: Boolean(body.runTests),
+              actor: 'user',
+            })
+          );
+          sendJson(res, 200, result, mask);
+          return;
+        }
+        if (pathname === '/api/system/versions/promote-stable' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const selfTarget = {
+            projectId: '__vibeci_self__',
+            projectName: 'VibeCI Platform (Self)',
+            repoPath: process.cwd(),
+          };
+          const result = await engine.concurrency.withProjectLock('__vibeci_self__', 'deployment', () =>
+            engine.versions.promoteToStable(selfTarget, {
+              sourceRef: body.sourceRef ? String(body.sourceRef) : undefined,
+              approvedByUser: Boolean(body.approvedByUser),
+              reason: body.reason ? String(body.reason) : undefined,
+              verifyBeforePromote: body.verifyBeforePromote !== false,
+              runTests: Boolean(body.runTests),
+              actor: 'user',
+            })
+          );
+          sendJson(res, 200, result, mask);
+          return;
+        }
+        if (pathname === '/api/system/versions/undo' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const selfTarget = {
+            projectId: '__vibeci_self__',
+            projectName: 'VibeCI Platform (Self)',
+            repoPath: process.cwd(),
+          };
+          const result = await engine.concurrency.withProjectLock('__vibeci_self__', 'deployment', () =>
+            engine.versions.undoLastSwitch(selfTarget, {
+              approvedByUser: Boolean(body.approvedByUser),
+              actor: 'user',
+            })
+          );
+          sendJson(res, 200, result, mask);
+          return;
+        }
         if (pathname === '/api/security/vuln-cache' && method === 'POST') {
           const body = await readJsonBody(req);
           await engine.securityScanner.updateLocalCache(
@@ -628,6 +719,107 @@ export async function startLocalApiServer(options: {
             const to = url.searchParams.get('to') ?? '';
             const comparison = await engine.deployments.compareReleases(from, to);
             return sendJson(res, 200, { comparison }, mask);
+          }
+          if (sub === 'versions' && method === 'GET') {
+            const p = await engine.projects.getProject(projectId);
+            if (!p) return sendJson(res, 404, { error: 'Project not found' });
+            const overview = await engine.versions.getVersionOverview({
+              projectId: p.id,
+              projectName: p.name,
+              repoPath: p.localPath,
+            });
+            return sendJson(res, 200, { overview }, mask);
+          }
+          if (sub === 'versions/init' && method === 'POST') {
+            const p = await engine.projects.getProject(projectId);
+            if (!p) return sendJson(res, 404, { error: 'Project not found' });
+            const body = await readJsonBody(req);
+            const result = await engine.concurrency.withProjectLock(projectId, 'deployment', () =>
+              engine.versions.initializeTwoState(
+                { projectId: p.id, projectName: p.name, repoPath: p.localPath },
+                {
+                  stableCommit: String(body.stableCommit ?? 'HEAD'),
+                  stableBranch: body.stableBranch ? String(body.stableBranch) : 'stable',
+                  currentBranch: body.currentBranch ? String(body.currentBranch) : undefined,
+                  verifyBeforePin: body.verifyBeforePin !== false,
+                  runTests: Boolean(body.runTests),
+                  actor: 'user',
+                }
+              )
+            );
+            return sendJson(res, 200, result, mask);
+          }
+          if (sub === 'versions/checkpoint' && method === 'POST') {
+            const p = await engine.projects.getProject(projectId);
+            if (!p) return sendJson(res, 404, { error: 'Project not found' });
+            const body = await readJsonBody(req);
+            const checkpoint = await engine.versions.createRecoveryCheckpoint(
+              { projectId: p.id, projectName: p.name, repoPath: p.localPath },
+              { reason: body.reason ? String(body.reason) : 'Manual developer checkpoint', actor: 'user', stashDirtyWork: false }
+            );
+            return sendJson(res, 200, { checkpoint }, mask);
+          }
+          if (sub === 'versions/verify' && method === 'POST') {
+            const p = await engine.projects.getProject(projectId);
+            if (!p) return sendJson(res, 404, { error: 'Project not found' });
+            const body = await readJsonBody(req);
+            const verification = await engine.versions.verifyCommitInWorktree(
+              p.localPath,
+              String(body.targetRef ?? 'HEAD'),
+              { runTests: Boolean(body.runTests) }
+            );
+            return sendJson(res, 200, { verification }, mask);
+          }
+          if (sub === 'versions/switch' && method === 'POST') {
+            const p = await engine.projects.getProject(projectId);
+            if (!p) return sendJson(res, 404, { error: 'Project not found' });
+            const body = await readJsonBody(req);
+            const result = await engine.concurrency.withProjectLock(projectId, 'deployment', () =>
+              engine.versions.switchVersion(
+                { projectId: p.id, projectName: p.name, repoPath: p.localPath },
+                {
+                  destination: (String(body.destination ?? 'stable') as 'stable' | 'current' | 'commit'),
+                  commitHash: body.commitHash ? String(body.commitHash) : undefined,
+                  approvedByUser: Boolean(body.approvedByUser),
+                  reason: body.reason ? String(body.reason) : undefined,
+                  verifyBeforeSwitch: body.verifyBeforeSwitch !== false,
+                  runTests: Boolean(body.runTests),
+                  actor: 'user',
+                }
+              )
+            );
+            return sendJson(res, 200, result, mask);
+          }
+          if (sub === 'versions/promote-stable' && method === 'POST') {
+            const p = await engine.projects.getProject(projectId);
+            if (!p) return sendJson(res, 404, { error: 'Project not found' });
+            const body = await readJsonBody(req);
+            const result = await engine.concurrency.withProjectLock(projectId, 'deployment', () =>
+              engine.versions.promoteToStable(
+                { projectId: p.id, projectName: p.name, repoPath: p.localPath },
+                {
+                  sourceRef: body.sourceRef ? String(body.sourceRef) : undefined,
+                  approvedByUser: Boolean(body.approvedByUser),
+                  reason: body.reason ? String(body.reason) : undefined,
+                  verifyBeforePromote: body.verifyBeforePromote !== false,
+                  runTests: Boolean(body.runTests),
+                  actor: 'user',
+                }
+              )
+            );
+            return sendJson(res, 200, result, mask);
+          }
+          if (sub === 'versions/undo' && method === 'POST') {
+            const p = await engine.projects.getProject(projectId);
+            if (!p) return sendJson(res, 404, { error: 'Project not found' });
+            const body = await readJsonBody(req);
+            const result = await engine.concurrency.withProjectLock(projectId, 'deployment', () =>
+              engine.versions.undoLastSwitch(
+                { projectId: p.id, projectName: p.name, repoPath: p.localPath },
+                { approvedByUser: Boolean(body.approvedByUser), actor: 'user' }
+              )
+            );
+            return sendJson(res, 200, result, mask);
           }
           if (sub === 'rollback' && method === 'POST') {
             const body = await readJsonBody(req);
